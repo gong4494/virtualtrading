@@ -1,0 +1,17 @@
+{
+  "name": "stocksprout",
+  "private": true,
+  "version": "1.0.0",
+  "description": "StockSprout - a kid-friendly virtual stock market using real US market data",
+  "packageManager": "pnpm@10.12.1",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev:api": "pnpm --filter @stocksprout/api dev",
+    "dev:web": "pnpm --filter @stocksprout/web dev",
+    "build": "pnpm --filter @stocksprout/web build && pnpm --filter @stocksprout/api build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm --filter @stocksprout/api test",
+    "test:e2e": "pnpm --filter @stocksprout/e2e test",
+    "lint": "pnpm -r typecheck"
+  }
+}

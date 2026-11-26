@@ -1,0 +1,8 @@
+packages:
+  - apps/*
+  - packages/*
+  - infra
+  - e2e
+onlyBuiltDependencies:
+  - esbuild
+  - bcrypt
