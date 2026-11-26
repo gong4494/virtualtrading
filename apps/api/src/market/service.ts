@@ -320,6 +320,11 @@ export class MarketDataService extends EventEmitter {
     return (await this.getQuotes([symbol], maxAgeMs)).get(symbol.toUpperCase()) ?? null;
   }
 
+  /** Drop cached records (used when a test rewinds its clock). */
+  forget(symbols: string[]): void {
+    for (const s of symbols) this.records.delete(s);
+  }
+
   /** Cached quote without network access (may be null). */
   peekQuote(symbol: string): Quote | null {
     const r = this.records.get(symbol);

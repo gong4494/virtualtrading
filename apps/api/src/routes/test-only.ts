@@ -12,6 +12,7 @@ export function registerTestRoutes(app: FastifyInstance, ctx: AppContext) {
   app.post('/api/test/prices', async (req) => {
     const body = z.array(z.object({ symbol: z.string(), price: z.number(), prevClose: z.number().optional(), bid: z.number().optional(), ask: z.number().optional() })).parse(req.body);
     for (const p of body) provider.set(p.symbol, p.price, p.prevClose ?? p.price, { bid: p.bid, ask: p.ask });
+    ctx.market.forget(body.map((p) => p.symbol));
     await ctx.market.getQuotes(body.map((p) => p.symbol), 0);
     for (const p of body) ctx.market.emit('quote', ctx.market.peekQuote(p.symbol));
     return { ok: true };

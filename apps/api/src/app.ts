@@ -18,6 +18,7 @@ import { MarketCalendar } from './market/calendar.js';
 import { createProvider } from './market/factory.js';
 import { MarketDataService } from './market/service.js';
 import type { MarketDataProvider } from './market/types.js';
+import { TestProvider } from './market/test-provider.js';
 import { TradingEngine } from './trading/engine.js';
 import { PortfolioService } from './portfolio/service.js';
 import { GamificationService } from './gamification/service.js';
@@ -54,7 +55,9 @@ export async function buildApp(cfg: Config, opts: BuildOptions = {}): Promise<{ 
   const events = new AppEvents();
   const auth = opts.auth ?? createAuthDriver(cfg, db);
   const sessions = new Sessions(cfg, db, auth);
-  const market = new MarketDataService(opts.provider ?? createProvider(cfg), new MarketCalendar(), cfg, app.log, now);
+  const provider = opts.provider ?? createProvider(cfg);
+  if (provider instanceof TestProvider && cfg.NODE_ENV === 'test') provider.now = now;
+  const market = new MarketDataService(provider, new MarketCalendar(), cfg, app.log, now);
   const engine = new TradingEngine(db, market, cfg, events, now);
   const portfolio = new PortfolioService(db, market, now);
   const games = new GamificationService(db, portfolio, now);
@@ -76,7 +79,7 @@ export async function buildApp(cfg: Config, opts: BuildOptions = {}): Promise<{ 
     crossOriginEmbedderPolicy: false,
   });
   await app.register(cookie);
-  await app.register(rateLimit, { global: true, max: 300, timeWindow: '1 minute' });
+  await app.register(rateLimit, { global: true, max: cfg.RATE_LIMIT_MAX, timeWindow: '1 minute' });
   await app.register(websocket, { options: { maxPayload: 16 * 1024 } });
 
   // CSRF protection: state-changing requests must come from our own origin and

@@ -1,0 +1,58 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: 246 245 251;
+  --surface: 255 255 255;
+  --raised: 241 239 250;
+  --ink: 24 22 43;
+  --muted: 104 101 128;
+  --line: 228 225 240;
+  --brand: 109 74 255;
+  --brand-ink: 255 255 255;
+  --up: 0 166 118;
+  --down: 230 57 86;
+  --accent: 255 176 32;
+  --sky: 40 150 255;
+  color-scheme: light;
+}
+:root[data-theme='dark'] {
+  --bg: 14 13 26;
+  --surface: 24 22 41;
+  --raised: 34 31 56;
+  --ink: 241 239 252;
+  --muted: 160 156 190;
+  --line: 48 45 74;
+  --brand: 140 112 255;
+  --brand-ink: 255 255 255;
+  --up: 34 211 148;
+  --down: 255 99 120;
+  --accent: 255 196 70;
+  --sky: 90 180 255;
+  color-scheme: dark;
+}
+
+html, body { background: rgb(var(--bg)); color: rgb(var(--ink)); }
+body { font-feature-settings: 'tnum' 1; -webkit-font-smoothing: antialiased; }
+.tabular { font-variant-numeric: tabular-nums; }
+
+@layer components {
+  .card { @apply rounded-xl2 border border-line bg-surface shadow-card; }
+  .btn { @apply inline-flex items-center justify-center gap-2 rounded-full px-5 py-2.5 font-bold transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50; }
+  .btn-primary { @apply btn bg-brand text-brand-ink hover:brightness-110; }
+  .btn-ghost { @apply btn border border-line bg-surface text-ink hover:bg-raised; }
+  .btn-buy { @apply btn bg-up text-white hover:brightness-110; }
+  .btn-sell { @apply btn bg-down text-white hover:brightness-110; }
+  .input { @apply w-full rounded-xl border border-line bg-surface px-4 py-3 text-ink outline-none placeholder:text-muted focus:border-brand focus:ring-2 focus:ring-brand/20; }
+  .label { @apply mb-1.5 block text-sm font-bold text-muted; }
+  .chip { @apply inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-bold; }
+  .h1 { @apply text-2xl font-extrabold tracking-tight sm:text-3xl; }
+  .h2 { @apply text-lg font-extrabold; }
+}
+
+@keyframes flash-up { from { background: rgb(var(--up) / 0.25); } to { background: transparent; } }
+@keyframes flash-down { from { background: rgb(var(--down) / 0.25); } to { background: transparent; } }
+.flash-up { animation: flash-up 0.9s ease-out; border-radius: 0.375rem; }
+.flash-down { animation: flash-down 0.9s ease-out; border-radius: 0.375rem; }
+@media (prefers-reduced-motion: reduce) { .flash-up, .flash-down { animation: none; } }
