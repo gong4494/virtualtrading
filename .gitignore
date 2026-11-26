@@ -13,3 +13,5 @@ playwright-report/
 .DS_Store
 *.tsbuildinfo
 next-env.d.ts
+cdk-outputs.json
+cdk.context.json

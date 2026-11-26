@@ -44,7 +44,8 @@ export async function buildApp(cfg: Config, opts: BuildOptions = {}): Promise<{ 
       level: cfg.LOG_LEVEL,
       redact: ['req.headers.cookie', 'req.headers.authorization', 'res.headers["set-cookie"]'],
     },
-    trustProxy: cfg.TRUST_PROXY,
+    // Trust exactly N proxy hops (e.g. ALB + CloudFront) so X-Forwarded-For cannot be spoofed by clients.
+    trustProxy: (_addr: string, hop: number) => hop < cfg.TRUST_PROXY_HOPS,
     bodyLimit: 64 * 1024,
   });
 

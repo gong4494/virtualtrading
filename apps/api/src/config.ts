@@ -20,7 +20,8 @@ const schema = z.object({
   LOG_LEVEL: z.string().default('info'),
   /** Public origin of the website, e.g. https://d123.cloudfront.net. Used for cookies & origin checks. */
   PUBLIC_ORIGIN: z.string().default('http://localhost:3000'),
-  TRUST_PROXY: bool(true),
+  /** Number of proxies in front of the app (CloudFront + ALB = 2). Used to derive the real client IP safely. */
+  TRUST_PROXY_HOPS: z.coerce.number().int().min(0).max(5).default(0),
   /** Requests per minute per client IP across the API (WAF adds an edge limit too). */
   RATE_LIMIT_MAX: z.coerce.number().default(300),
   /** If set, the API also serves the statically exported web app from this directory. */
