@@ -164,12 +164,23 @@ export function isConditionFailed(err: unknown): boolean {
 }
 
 /**
- * Time-sortable unique id (21 chars, base36): 9 chars of milliseconds + 12 random.
- * Sorting ids lexicographically sorts by creation time.
+ * Time-sortable unique id (21 chars, base36): 9 chars of milliseconds, 4 chars of a
+ * per-process sequence (keeps ids strictly increasing within the same millisecond),
+ * then 8 random chars. Sorting ids lexicographically sorts by creation order.
  */
+let lastMs = 0;
+let seq = 0;
 export function newId(nowMs: number = Date.now()): string {
-  const rnd = BigInt(`0x${randomBytes(8).toString('hex')}`).toString(36).padStart(12, '0').slice(-12);
-  return `${idPrefix(nowMs)}${rnd}`;
+  let ms = Math.floor(nowMs);
+  if (ms <= lastMs) {
+    ms = lastMs;
+    seq++;
+  } else {
+    lastMs = ms;
+    seq = 0;
+  }
+  const rnd = BigInt(`0x${randomBytes(6).toString('hex')}`).toString(36).padStart(8, '0').slice(-8);
+  return `${idPrefix(ms)}${(seq % 36 ** 4).toString(36).padStart(4, '0')}${rnd}`;
 }
 
 export function idPrefix(nowMs: number): string {
