@@ -23,10 +23,15 @@ class LiveStore {
   private stopped = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private pinger: ReturnType<typeof setInterval> | null = null;
+  private poller: ReturnType<typeof setInterval> | null = null;
+  private statusPoller: ReturnType<typeof setInterval> | null = null;
+  /** 'ws' = server push over /ws; 'poll' = HTTP polling (serverless/Lambda backends). */
+  mode: 'ws' | 'poll' = process.env.NEXT_PUBLIC_LIVE_MODE === 'poll' ? 'poll' : 'ws';
 
   start() {
     this.stopped = false;
-    this.connect();
+    if (this.mode === 'poll') this.startPolling();
+    else this.connect();
     // Seed status quickly over HTTP (also works if WebSockets are blocked).
     api<{ market: MarketStatus; feed: FeedInfo }>('/api/market/status').then((r) => {
       this.market = r.market;
@@ -35,8 +40,40 @@ class LiveStore {
     }).catch(() => undefined);
   }
 
+  /** Poll fresh quotes for every subscribed symbol (every 3 s while the tab is visible). */
+  private startPolling() {
+    if (this.poller) return;
+    const pollQuotes = async () => {
+      if (this.stopped || (typeof document !== 'undefined' && document.hidden)) return;
+      const symbols = [...this.refs.keys()].slice(0, 60);
+      if (!symbols.length) return;
+      try {
+        const r = await api<{ quotes: Quote[]; feed: FeedInfo }>(`/api/stocks/quotes?symbols=${symbols.join(',')}`);
+        for (const q of r.quotes) this.quotes.set(q.symbol, q);
+        this.feed = r.feed;
+        this.connected = true;
+      } catch {
+        this.connected = false;
+      }
+      this.emit();
+    };
+    const pollStatus = () => api<{ market: MarketStatus; feed: FeedInfo }>('/api/market/status').then((r) => {
+      this.market = r.market;
+      this.feed = r.feed;
+      this.emit();
+    }).catch(() => undefined);
+    this.poller = setInterval(() => void pollQuotes(), 3000);
+    this.statusPoller = setInterval(() => void pollStatus(), 60_000);
+    this.kickPoll = () => void pollQuotes();
+  }
+
+  private kickPoll: (() => void) | null = null;
+
   stop() {
     this.stopped = true;
+    if (this.poller) clearInterval(this.poller);
+    if (this.statusPoller) clearInterval(this.statusPoller);
+    this.poller = this.statusPoller = null;
     if (this.timer) clearTimeout(this.timer);
     if (this.pinger) clearInterval(this.pinger);
     this.ws?.close();
@@ -81,6 +118,12 @@ class LiveStore {
       if (this.pinger) clearInterval(this.pinger);
       this.emit();
       if (this.stopped || ev.code === 4401) return;
+      if (this.attempt >= 2) {
+        // WebSockets unavailable (e.g. serverless backend or blocked by a network): poll instead.
+        this.mode = 'poll';
+        this.startPolling();
+        return;
+      }
       const delay = Math.min(30_000, 1000 * 2 ** this.attempt++) * (0.5 + Math.random() / 2);
       this.timer = setTimeout(() => this.connect(), delay);
     };
@@ -96,7 +139,10 @@ class LiveStore {
       this.refs.set(s, n + 1);
       return n === 0;
     });
-    if (fresh.length) this.send({ type: 'subscribe', symbols: fresh });
+    if (fresh.length) {
+      this.send({ type: 'subscribe', symbols: fresh });
+      if (this.mode === 'poll') setTimeout(() => this.kickPoll?.(), 50);
+    }
     return () => {
       const gone = symbols.filter((s) => {
         const n = (this.refs.get(s) ?? 1) - 1;

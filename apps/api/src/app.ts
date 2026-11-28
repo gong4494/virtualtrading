@@ -36,6 +36,8 @@ export interface BuildOptions {
   now?: () => number;
   /** Start background loops (stream, polling, matcher, snapshots). */
   background?: boolean;
+  /** Register the /ws gateway (not available on Lambda). */
+  websocket?: boolean;
 }
 
 export async function buildApp(cfg: Config, opts: BuildOptions = {}): Promise<{ app: FastifyInstance; ctx: AppContext }> {
@@ -85,10 +87,16 @@ export async function buildApp(cfg: Config, opts: BuildOptions = {}): Promise<{ 
 
   // CSRF protection: state-changing requests must come from our own origin and
   // carry a custom header (which cross-site forms/requests cannot set without CORS).
+  if (cfg.ORIGIN_VERIFY_SECRET) {
+    // Lambda/API Gateway is only reachable through CloudFront, which adds this secret header.
+    app.addHook('onRequest', async (req) => {
+      if (req.headers['x-origin-verify'] !== cfg.ORIGIN_VERIFY_SECRET) throw new AppError(403, 'FORBIDDEN', 'Direct access not allowed.');
+    });
+  }
   app.addHook('onRequest', async (req) => {
     if (['GET', 'HEAD', 'OPTIONS'].includes(req.method) || !req.url.startsWith('/api/')) return;
     const origin = req.headers.origin;
-    if (cfg.NODE_ENV === 'production' && origin && origin !== cfg.PUBLIC_ORIGIN) {
+    if (cfg.NODE_ENV === 'production' && !cfg.SKIP_ORIGIN_CHECK && origin && origin !== cfg.PUBLIC_ORIGIN) {
       throw new AppError(403, 'BAD_ORIGIN', 'Request origin not allowed.');
     }
     if (req.headers['x-stocksprout'] !== '1') throw new AppError(403, 'CSRF', 'Missing request header.');
@@ -121,7 +129,7 @@ export async function buildApp(cfg: Config, opts: BuildOptions = {}): Promise<{ 
   registerFamilyRoutes(app, ctx);
   registerTradingRoutes(app, ctx);
   registerMarketRoutes(app, ctx);
-  registerWebSocket(app, ctx);
+  if (opts.websocket !== false) registerWebSocket(app, ctx);
 
   if (cfg.MARKET_DATA_PROVIDER === 'test' && cfg.NODE_ENV === 'test') {
     // Test-only hooks for e2e tests (never registered outside NODE_ENV=test).
@@ -132,7 +140,13 @@ export async function buildApp(cfg: Config, opts: BuildOptions = {}): Promise<{ 
   if (cfg.SERVE_WEB_DIR) {
     const root = resolve(cfg.SERVE_WEB_DIR);
     if (existsSync(root)) {
-      await app.register(fastifyStatic, { root, extensions: ['html'], index: ['index.html'] });
+      await app.register(fastifyStatic, {
+        root, extensions: ['html'], index: ['index.html'], redirect: true, wildcard: true,
+        // Hashed Next.js assets are immutable; HTML must always be revalidated.
+        setHeaders: (res, path) => {
+          res.setHeader('cache-control', path.includes('/_next/static/') ? 'public, max-age=31536000, immutable' : 'public, max-age=0, must-revalidate');
+        },
+      });
       app.setNotFoundHandler((req, reply) => {
         if (req.url.startsWith('/api/')) return reply.code(404).send({ error: 'NOT_FOUND', message: 'Not found' });
         return reply.code(404).type('text/html').sendFile('404.html');
@@ -158,6 +172,7 @@ export async function buildApp(cfg: Config, opts: BuildOptions = {}): Promise<{ 
     timers.push(setInterval(() => void portfolio.maybeSnapshot().catch((e) => app.log.warn({ err: e.message }, 'snapshot failed')), 5 * 60_000));
   } else {
     await market.verify();
+    await market.loadCalendar();
   }
   app.addHook('onClose', async () => {
     timers.forEach(clearInterval);

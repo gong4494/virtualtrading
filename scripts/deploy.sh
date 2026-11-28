@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build and deploy StockSprout to AWS (us-east-1).
-# Prereqs: AWS credentials for the target account, Docker (with buildx for arm64), Node 22, pnpm.
+# Prereqs: AWS credentials for the target account, Node 22, pnpm. (No Docker needed: Lambdas are bundled locally with esbuild.)
 # Usage: scripts/deploy.sh [extra cdk args, e.g. -c domainName=app.example.com -c hostedZoneName=example.com -c alertEmail=you@example.com]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -13,7 +13,7 @@ pnpm -r typecheck
 if [[ "${SKIP_TESTS:-0}" != "1" ]]; then pnpm test; fi
 
 echo "==> Building static web app"
-NODE_ENV=production pnpm --filter @stocksprout/web build
+NODE_ENV=production NEXT_PUBLIC_LIVE_MODE=poll pnpm --filter @stocksprout/web build
 
 echo "==> Bootstrapping CDK (idempotent)"
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text)

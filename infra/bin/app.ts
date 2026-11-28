@@ -15,8 +15,8 @@ new StockSproutStack(app, stackName, {
   marketDataProvider: (ctx('marketDataProvider') as 'alpaca' | 'massive') ?? 'alpaca',
   alpacaFeed: (ctx('alpacaFeed') as 'sip' | 'iex' | 'delayed_sip') ?? 'sip',
   protectData: ctx('protectData') !== 'false',
-  availabilityZones: (ctx('azs') ?? 'us-east-1a,us-east-1b').split(','),
-  cpuArch: (ctx('cpuArch') as 'arm64' | 'x86_64') ?? 'arm64',
-  description: 'StockSprout - kid-friendly virtual stock market (static site, API on Fargate, RDS, Cognito, WAF)',
+  cdn: ctx('cdn') !== 'false',
+  availabilityZones: ctx('azs')?.split(','),
+  description: 'StockSprout - kid-friendly virtual stock market (static site on CloudFront/S3, API on Lambda, RDS, Cognito, WAF)',
 });
 cdk.Tags.of(app).add('app', 'stocksprout');

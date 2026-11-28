@@ -13,6 +13,8 @@
   },
   "dependencies": {
     "@aws-sdk/client-cognito-identity-provider": "^3.1178.0",
+    "@aws-sdk/client-secrets-manager": "^3.1179.0",
+    "@fastify/aws-lambda": "^5.1.4",
     "@fastify/cookie": "^11.1.5",
     "@fastify/helmet": "^13.2.0",
     "@fastify/rate-limit": "^10.3.0",
@@ -29,6 +31,7 @@
     "zod": "^3.25.76"
   },
   "devDependencies": {
+    "@types/aws-lambda": "^8.10.164",
     "@types/node": "^22.20.7",
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",

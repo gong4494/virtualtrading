@@ -119,7 +119,7 @@ export class MarketDataService extends EventEmitter {
     this.syncStreamSymbols();
   }
 
-  private async loadCalendar(): Promise<void> {
+  async loadCalendar(): Promise<void> {
     if (!this.provider.getCalendar) return;
     try {
       const today = etDate(new Date(this.now()));

@@ -1,26 +1,22 @@
 # Estimated monthly costs
 
-## AWS infrastructure (us-east-1, on-demand prices, small production load)
+## AWS infrastructure — serverless deployment (us-east-1, small load)
 
 | Service | Configuration | ≈ USD / month |
 |---|---|---|
-| ECS Fargate | 1 task, 0.5 vCPU / 1 GB, ARM64 (Graviton), 24×7 | 14 |
-| Public IPv4 | 1 address for the task's outbound traffic | 4 |
-| Application Load Balancer | internal; hourly + ~1 LCU | 18–22 |
+| Lambda (api) | 1 GB ARM; ~1–3 M requests/month incl. 3 s price polling | 1–8 (free tier covers 1 M req + 400k GB-s) |
+| Lambda (jobs) | 512 MB, every minute, ~50 s during market hours | 2–3 |
+| API Gateway HTTP API | $1.00 per million requests | 1–3 |
+| NAT instance | t4g.nano + public IPv4 | 7 |
 | RDS PostgreSQL | db.t4g.micro single-AZ, 20 GB gp3, 7-day backups | 14 |
-| CloudFront | free tier covers 1 TB + 10M requests | 0–2 |
-| S3 | static site < 50 MB | < 1 |
-| AWS WAF | 1 web ACL + 5 rules + requests | 10–11 |
-| Secrets Manager | 2 secrets | 1 |
-| Cognito | Essentials tier, first 10,000 MAU free | 0 |
-| CloudWatch | logs (30 days), 5 alarms, 1 metric filter | 2–4 |
-| ECR | image storage | < 1 |
-| Route 53 *(optional)* | hosted zone ($0.50) + domain (~$14/year) | ~2 |
-| **Total** | | **≈ $65–80 / month** |
+| CloudFront + S3 *(cdn mode)* | free tier covers typical usage | 0–2 |
+| AWS WAF *(cdn mode)* | 1 ACL + 5 rules | 10–11 |
+| Secrets Manager | 3 secrets | 1.2 |
+| Cognito | Essentials, first 10k MAU free | 0 |
+| CloudWatch | logs + 5 alarms | 2–4 |
+| **Total** | | **≈ $40–55 / month** (≈ $30–40 without CloudFront/WAF) |
 
-Deliberately avoided: NAT gateway (~$33/mo), Multi-AZ RDS (doubles DB cost; enable when uptime requirements justify it), API Gateway + Lambda for WebSockets (can't hold the provider's persistent stream).
-
-Scaling notes: Fargate and RDS sizes are the main levers. db.t4g.small (~$25/mo) and a 1 vCPU task (~$28/mo) handle a much larger user base. CloudFront/WAF request charges grow linearly but stay small for an education site.
+Polling volume is the main variable cost: each kid with the app open makes ~20 requests/min. 100 kids × 1 h/day ≈ 3.6 M requests/month ≈ $4 API Gateway + ~$5 Lambda.
 
 ## Market data
 

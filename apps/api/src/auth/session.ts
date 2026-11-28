@@ -38,7 +38,7 @@ export class Sessions {
   constructor(private cfg: Config, private db: Db, private auth: AuthDriver) {}
 
   private get secure() {
-    return this.cfg.PUBLIC_ORIGIN.startsWith('https://');
+    return this.cfg.COOKIE_SECURE || this.cfg.PUBLIC_ORIGIN.startsWith('https://');
   }
 
   setCookies(reply: FastifyReply, tokens: Tokens, role: Role): void {

@@ -7,7 +7,6 @@ Everything is defined in `infra/` (AWS CDK, TypeScript) and deploys to **us-east
 | Dependency | Why | Where |
 |---|---|---|
 | AWS account + credentials (admin or CDK deploy permissions) | Create the stack | `aws configure` / SSO |
-| Docker with `buildx` | CDK builds the API container image (arm64 by default; on an x86 machine either enable QEMU or pass `-c cpuArch=x86_64`) | Docker Desktop / `docker buildx` |
 | Node 22 + pnpm 10 | Build | `corepack enable` |
 | Market data keys | Real prices | [MARKET_DATA.md](MARKET_DATA.md) |
 | *(optional)* Route 53 hosted zone | Custom domain + ACM certificate | Route 53 |
@@ -34,8 +33,8 @@ The script type-checks, runs the tests, builds the static site, bootstraps CDK a
 | `alertEmail` | – | SNS email for CloudWatch alarms |
 | `marketDataProvider` | `alpaca` | `alpaca` or `massive` |
 | `alpacaFeed` | `sip` | Requested Alpaca feed (verified at runtime) |
-| `cpuArch` | `arm64` | `arm64` (cheaper Graviton) or `x86_64` |
-| `azs` | `us-east-1a,us-east-1b` | AZs for the VPC |
+| `cdn` | `true` | `false` = interim mode without CloudFront/WAF/S3 (the API Lambda serves the site; for accounts not yet verified for CloudFront) |
+| `azs` | first 2 AZs | AZs for the VPC |
 | `protectData` | `true` | `false` for throwaway stacks (lets the DB, Cognito pool and secrets be destroyed) |
 | `stackName` | `StockSprout` | Stack name; the secret is `<stackName>/market-data` |
 
@@ -46,7 +45,7 @@ The stack creates the secret `StockSprout/market-data` with `REPLACE_ME` placeho
 ```bash
 aws secretsmanager put-secret-value --region us-east-1 --secret-id StockSprout/market-data \
   --secret-string '{"ALPACA_API_KEY_ID":"AK…","ALPACA_API_SECRET_KEY":"…","MASSIVE_API_KEY":"REPLACE_ME"}'
-scripts/restart-api.sh       # ECS injects secrets at task start
+scripts/restart-api.sh       # Lambdas read secrets at cold start; this recycles them
 ```
 
 ## Verify the deployment
@@ -68,9 +67,9 @@ This checks the home page, `/api/health` (API + database), `/api/market/status` 
 - **Logs:** CloudWatch log group in the `ApiLogGroup` output (30-day retention). RDS PostgreSQL logs are exported too.
 - **Alarms (SNS → `alertEmail`):** API 5xx, unhealthy task, DB CPU, DB free storage, market stream errors.
 - **Backups:** RDS automated backups (7 days, point-in-time restore); a final snapshot is taken if the stack is deleted with `protectData=true`.
-- **Updating:** re-run `scripts/deploy.sh`. ECS does a rolling deploy with circuit-breaker rollback; database migrations run automatically at startup under an advisory lock.
+- **Updating:** re-run `scripts/deploy.sh`. Database migrations run automatically on Lambda cold start under an advisory lock.
 - **Rotating market keys:** `put-secret-value`, then `scripts/restart-api.sh`.
-- **Scaling:** one task handles thousands of concurrent users. To scale out, move the upstream stream into its own service, or give each task its own data key. The order matcher is already multi-instance safe (row locks).
+- **Scaling:** Lambda scales automatically; watch RDS connections (each container holds ≤3) and add RDS Proxy if concurrency grows into the hundreds.
 - **Tear down:** `pnpm --filter @stocksprout/infra exec cdk destroy`. With `protectData=true` the DB snapshot, user pool and secret are retained.
 
 ## Local development

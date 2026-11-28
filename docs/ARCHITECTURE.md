@@ -1,57 +1,53 @@
 # Architecture
 
-## AWS architecture diagram
+## AWS architecture diagram (serverless / Lambda — the deployed configuration)
 
 ```mermaid
 flowchart LR
-  subgraph Users
-    P[Parent browser]
-    K[Kid browser / tablet / phone]
+  U[Parent & kid browsers]
+  subgraph Edge["Edge (cdn=true)"]
+    WAF[AWS WAF] --- CF[CloudFront HTTPS]
   end
-
-  subgraph Edge["AWS edge (global)"]
-    R53[Route 53<br/>optional custom domain]
-    ACM[ACM certificate<br/>us-east-1]
-    WAF[AWS WAF<br/>rate limits + managed rules]
-    CF[CloudFront<br/>HTTPS, HTTP/2+3, WebSockets]
+  S3[(S3: static Next.js export)]
+  APIGW[API Gateway HTTP API<br/>HTTPS, throttling]
+  subgraph VPC["VPC (2 AZs)"]
+    API[Lambda: api<br/>Fastify app]
+    JOBS[Lambda: jobs<br/>every 1 min]
+    NAT[NAT instance t4g.nano]
+    RDS[(RDS PostgreSQL 16)]
   end
+  EB[EventBridge schedule]
+  COG[Cognito]
+  SM[Secrets Manager]
+  MD[(Market data provider<br/>Alpaca / Massive REST)]
 
-  subgraph Region["us-east-1"]
-    S3[(S3 bucket<br/>static Next.js export<br/>private, OAC)]
-    subgraph VPC["VPC (2 AZs, no NAT)"]
-      ALB[Internal ALB<br/>private subnets<br/>reached only via CloudFront VPC origin]
-      ECS[ECS Fargate task<br/>Node.js API + /ws gateway<br/>market data stream<br/>limit-order matcher]
-      RDS[(RDS PostgreSQL 16<br/>encrypted, 7-day backups)]
-    end
-    COG[Amazon Cognito<br/>user pool]
-    SM[Secrets Manager<br/>DB creds + market data keys]
-    CW[CloudWatch<br/>logs, alarms → SNS]
-  end
-
-  MD[(Market data provider<br/>Alpaca or Massive<br/>REST + WebSocket)]
-
-  P & K --> R53 --> CF
-  CF -. TLS cert .- ACM
-  WAF --- CF
+  U --> CF
   CF -- "/*" --> S3
-  CF -- "/api/*, /ws" --> ALB --> ECS
-  ECS --> RDS
-  ECS --> COG
-  SM -. injected at task start .-> ECS
-  ECS -- "single upstream WebSocket + batched REST" --> MD
-  ECS --> CW
+  CF -- "/api/* + origin secret" --> APIGW --> API
+  EB --> JOBS
+  API & JOBS --> RDS
+  API & JOBS --> SM
+  API --> COG
+  API & JOBS -- via NAT --> MD
 ```
 
-### Why this shape
+**Interim mode (`-c cdn=false`)**: new AWS accounts may be blocked from creating CloudFront distributions until AWS Support verifies them. In that mode the `api` Lambda also serves the static site, and the public URL is the API Gateway HTTPS endpoint (no WAF). Redeploy with the default `cdn=true` once CloudFront is enabled.
+
+### Live prices on Lambda
+
+Lambda cannot hold the provider's streaming WebSocket, so the serverless deployment delivers live prices by **polling**: browsers request `/api/stocks/quotes` every 3 s for the symbols on screen; the API fetches **batched real-time REST snapshots** from the provider (cached ~2–5 s per container). Prices are the same real-time data (when the plan is entitled), with up to a few seconds of polling latency. The container-based variant (Fargate + `/ws` push from the upstream stream) remains supported by the code (`NEXT_PUBLIC_LIVE_MODE=ws`, `pnpm --filter @stocksprout/api start`) for a later move to true streaming.
+
+### Background work on Lambda
+
+`jobs` runs every minute (reserved concurrency 1, so runs never overlap). During the regular session it loops for ~50 s, checking open limit orders against live quotes every 5 s; it also expires day orders after the close and stores end-of-day portfolio snapshots.
 
 | Decision | Reason |
 |---|---|
-| **Static Next.js export on S3 + CloudFront** | Cheapest and fastest way to serve the UI; no server rendering needed (all data is per-user and fetched client-side). |
-| **One Fargate service instead of Lambda** | The market data provider allows a limited number of streaming connections per key, so one long-lived process must own the upstream WebSocket and fan it out to browsers. Lambda/API Gateway WebSockets can't hold that connection. The same process runs the limit-order matcher and end-of-day snapshots, so no extra Lambdas or schedulers are needed. |
-| **CloudFront VPC origin + internal ALB** | The load balancer has no public endpoint at all; only CloudFront can reach it. Browser, API and WebSocket share one origin, so cookies are first-party and there is no CORS. |
-| **No NAT gateway** | Saves ~$33/month. Tasks run in public subnets with a public IP *for outbound calls only*; the security group only admits the ALB. |
-| **PostgreSQL** | The trading ledger needs multi-row ACID transactions and row locks (`SELECT … FOR UPDATE`) to make balances race-free; relational queries power leaderboards and audits. |
-| **Cognito** | Managed password storage, policies, email verification and token issuance. Children get Cognito identities with **no email or phone**. |
+| Lambda + HTTP API | Requested; pay-per-request, no servers to manage. |
+| NAT **instance** instead of NAT gateway | Lambdas in the VPC need outbound internet for the market data provider; t4g.nano ≈ $3/mo vs ≈ $33/mo. |
+| PostgreSQL on RDS | ACID transactions and row locks keep virtual balances race-free; small pool (3) per Lambda container. |
+| Origin secret header | API Gateway's URL is public; the API rejects requests that didn't come through CloudFront (cdn mode). |
+| Cognito | Managed identities; children have no email/phone. |
 
 ## Application components
 
