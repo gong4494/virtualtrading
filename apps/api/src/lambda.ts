@@ -2,7 +2,8 @@ import awsLambdaFastify from '@fastify/aws-lambda';
 import type { APIGatewayProxyEventV2, Context } from 'aws-lambda';
 import { loadConfig } from './config.js';
 import { buildApp } from './app.js';
-import { loadSecretsIntoEnv } from './aws-secrets.js';
+import { loadSecretsIntoEnv, refreshMarketKeysIfNeeded } from './aws-secrets.js';
+import type { AppContext } from './context.js';
 
 /**
  * API Gateway (HTTP API, payload v2) → Fastify. The app instance, DB pool and
@@ -10,11 +11,13 @@ import { loadSecretsIntoEnv } from './aws-secrets.js';
  */
 type Handler = (event: APIGatewayProxyEventV2, context: Context) => Promise<unknown>;
 let handler: Promise<Handler> | null = null;
+let appCtx: AppContext | null = null;
 
 async function init(): Promise<Handler> {
   await loadSecretsIntoEnv();
   const cfg = loadConfig();
-  const { app } = await buildApp(cfg, { background: false, websocket: false });
+  const { app, ctx } = await buildApp(cfg, { background: false, websocket: false });
+  appCtx = ctx;
   const proxy = awsLambdaFastify(app, {
     decorateRequest: false,
     serializeLambdaArguments: false,
@@ -31,5 +34,7 @@ export const api = async (event: APIGatewayProxyEventV2, context: Context) => {
     handler = null;
     throw e;
   });
-  return (await handler)(event, context);
+  const h = await handler;
+  if (appCtx) await refreshMarketKeysIfNeeded(appCtx);
+  return h(event, context);
 };

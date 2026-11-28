@@ -1,7 +1,7 @@
 import type { Context } from 'aws-lambda';
 import { loadConfig } from './config.js';
 import { buildApp } from './app.js';
-import { loadSecretsIntoEnv } from './aws-secrets.js';
+import { loadSecretsIntoEnv, refreshMarketKeysIfNeeded } from './aws-secrets.js';
 import type { AppContext } from './context.js';
 
 /**
@@ -24,6 +24,7 @@ export const tick = async (_event: unknown, context: Context) => {
     throw e;
   });
   const ctx = await ctxP;
+  await refreshMarketKeysIfNeeded(ctx);
   const deadline = Date.now() + Math.min(50_000, context.getRemainingTimeInMillis() - 8_000);
   let fills = 0;
   let rounds = 0;
