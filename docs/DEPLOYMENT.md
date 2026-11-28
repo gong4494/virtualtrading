@@ -14,6 +14,14 @@ Everything is defined in `infra/` (AWS CDK, TypeScript) and deploys to **us-east
 
 Without a custom domain the site is served at `https://<id>.cloudfront.net` with CloudFront's HTTPS certificate.
 
+## New AWS accounts: verification first
+
+Brand-new accounts can be restricted until AWS verifies them. Deploys then fail with
+*"Your account must be verified before you can add new CloudFront resources"* or
+*"This account is currently blocked and not recognized as a valid account"* (EC2/RDS).
+Open a case at **AWS Support → Account and billing → Account verification**, quoting the message.
+Once the case is resolved, deploy normally. If only CloudFront is still pending, use `-c cdn=false` as an interim.
+
 ## One-command deploy
 
 ```bash
