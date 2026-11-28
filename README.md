@@ -11,7 +11,7 @@ A kid-friendly virtual stock market. Children (ages 9–14) get **$100,000 in vi
 
 ## Stack
 
-Next.js 15 · React 19 · TypeScript · Tailwind · TradingView Lightweight Charts | Fastify 5 · decimal.js | AWS CDK: CloudFront + S3, API Gateway + Lambda, EventBridge, DynamoDB, Cognito, Secrets Manager, CloudWatch, Route 53/ACM (optional). No VPC.
+Next.js 15 · React 19 · TypeScript · Tailwind · TradingView Lightweight Charts | Fastify 5 · decimal.js | AWS CDK: API Gateway + Lambda (website and API), EventBridge, DynamoDB, Cognito, Secrets Manager, CloudWatch, Route 53/ACM (optional). No VPC, CloudFront or WAF.
 
 ## Docs
 

@@ -1,6 +1,6 @@
 # Deployment (AWS)
 
-Everything is defined in `infra/` (AWS CDK, TypeScript) and deploys to **us-east-1**. ACM certificates for CloudFront must live there.
+Everything is defined in `infra/` (AWS CDK, TypeScript) and deploys to **us-east-1**: API Gateway + Lambda (website and API), DynamoDB, Cognito, Secrets Manager, EventBridge.
 
 ## What you need
 
@@ -12,21 +12,21 @@ Everything is defined in `infra/` (AWS CDK, TypeScript) and deploys to **us-east
 | *(optional)* Route 53 hosted zone | Custom domain + ACM certificate | Route 53 |
 | *(optional)* Cognito email via SES | Cognito's built-in email sender is limited to ~50 emails/day; configure SES for production volume | SES |
 
-Without a custom domain the site is served at `https://<id>.cloudfront.net` with CloudFront's HTTPS certificate.
+Without a custom domain the site is served at API Gateway's HTTPS URL, `https://<api-id>.execute-api.us-east-1.amazonaws.com`.
 
 ## New AWS accounts: verification first
 
 Brand-new accounts can be restricted until AWS verifies them. Deploys then fail with
-*"Your account must be verified before you can add new CloudFront resources"* or
+*"Your account must be verified before you can add new … resources"* or
 *"This account is currently blocked and not recognized as a valid account"* (EC2/RDS).
 Open a case at **AWS Support → Account and billing → Account verification**, quoting the message.
-Once the case is resolved, deploy normally. If only CloudFront is still pending, use `-c cdn=false` as an interim.
+Once the case is resolved, deploy normally. (The stack no longer uses CloudFront.)
 
 ## One-command deploy
 
 ```bash
 pnpm install
-scripts/deploy.sh                                   # default CloudFront URL
+scripts/deploy.sh                                   # API Gateway HTTPS URL
 # or with a domain + alarm emails:
 scripts/deploy.sh -c domainName=invest.example.com -c hostedZoneName=example.com -c alertEmail=ops@example.com
 ```
@@ -37,11 +37,10 @@ The script type-checks, runs the tests, builds the static site, bootstraps CDK a
 
 | Option | Default | |
 |---|---|---|
-| `domainName` / `hostedZoneName` | – | Custom domain (creates ACM cert + Route 53 alias records) |
+| `domainName` / `hostedZoneName` | – | Custom domain (API Gateway custom domain + ACM certificate + Route 53 alias) |
 | `alertEmail` | – | SNS email for CloudWatch alarms |
 | `marketDataProvider` | `alpaca` | `alpaca` or `massive` |
 | `alpacaFeed` | `sip` | Requested Alpaca feed (verified at runtime) |
-| `cdn` | `true` | `false` = interim mode without CloudFront/S3 (the API Lambda serves the site; for accounts not yet verified for CloudFront) |
 | `protectData` | `true` | `false` for throwaway stacks (lets the DynamoDB table, Cognito pool and secrets be destroyed) |
 | `stackName` | `StockSprout` | Stack name; the secret is `<stackName>/market-data` |
 

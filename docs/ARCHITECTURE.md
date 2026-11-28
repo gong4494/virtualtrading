@@ -1,14 +1,12 @@
 # Architecture
 
-## AWS architecture diagram (serverless, no VPC — the deployed configuration)
+## AWS architecture diagram (serverless — the deployed configuration)
 
 ```mermaid
 flowchart LR
   U[Parent & kid browsers]
-  CF[CloudFront HTTPS]
-  S3[(S3: static Next.js export)]
-  APIGW[API Gateway HTTP API<br/>HTTPS, throttling]
-  API[Lambda: api<br/>Fastify app]
+  APIGW[API Gateway HTTP API<br/>HTTPS, throttling<br/>optional custom domain]
+  API[Lambda: api<br/>Fastify: REST API + static website]
   JOBS[Lambda: jobs<br/>every 1 min]
   EB[EventBridge schedule]
   DDB[(DynamoDB<br/>single table, on-demand, PITR)]
@@ -16,9 +14,7 @@ flowchart LR
   SM[Secrets Manager]
   MD[(Market data provider<br/>Alpaca / Massive REST)]
 
-  U --> CF
-  CF -- "/*" --> S3
-  CF -- "/api/* + origin secret" --> APIGW --> API
+  U -- HTTPS --> APIGW --> API
   EB --> JOBS
   API & JOBS --> DDB
   API & JOBS --> SM
@@ -26,9 +22,7 @@ flowchart LR
   API & JOBS -- internet --> MD
 ```
 
-No VPC, NAT, RDS or WAF: the Lambdas run in the AWS-managed network with direct internet access to the market data provider and reach DynamoDB, Cognito and Secrets Manager through IAM-authorised AWS APIs. Abuse protection is API Gateway throttling plus in-app rate limits. A WAF can be added in front of CloudFront later if needed.
-
-**Interim mode (`-c cdn=false`)**: new AWS accounts may be blocked from creating CloudFront distributions until AWS Support verifies them. In that mode the `api` Lambda also serves the static site, and the public URL is the API Gateway HTTPS endpoint. Redeploy with the default `cdn=true` once CloudFront is enabled.
+No CloudFront, S3, VPC, NAT, RDS or WAF. API Gateway terminates HTTPS. The `api` Lambda serves both `/api/*` and the statically exported Next.js site (bundled into the function; hashed assets are sent with long-lived `immutable` cache headers, so browsers download them once). Security headers (CSP, HSTS, frame-ancestors, nosniff) are set by the app (helmet). Abuse protection is API Gateway throttling plus in-app rate limits. A CDN or WAF can be added later without code changes.
 
 ### Live prices on Lambda
 
@@ -43,7 +37,7 @@ Lambda cannot hold the provider's streaming WebSocket, so the serverless deploym
 | Lambda + HTTP API | Requested; pay-per-request, no servers to manage. |
 | No VPC | Nothing needs private networking: DynamoDB, Cognito and Secrets Manager are IAM-authorised AWS APIs, and Lambdas outside a VPC have internet access for market data. Saves the NAT cost and cold-start overhead. |
 | DynamoDB (single table) | Serverless, pay-per-request, no connections to manage from Lambda. Balances stay race-free through version-conditioned transactions (see [DATABASE.md](DATABASE.md)). |
-| Origin secret header | API Gateway's URL is public; the API rejects requests that didn't come through CloudFront (cdn mode). |
+| Website served by Lambda | Keeps one origin (cookies are first-party, no CORS) without CloudFront or S3. |
 | Cognito | Managed identities; children have no email/phone. |
 
 ## Application components

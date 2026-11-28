@@ -8,11 +8,11 @@ Validated at startup by `apps/api/src/config.ts` (zod). In AWS, the CDK stack se
 |---|---|---|---|
 | `NODE_ENV` | `development` | `production` | `test` enables test-only routes/provider (never in prod) |
 | `PORT` / `HOST` | `4000` / `0.0.0.0` | `4000` | Listen address |
-| `PUBLIC_ORIGIN` | `http://localhost:3000` | `https://<domain or cloudfront>` | Origin checks for CSRF/WebSocket; `https://` turns on `Secure` cookies |
-| `TRUST_PROXY_HOPS` | `0` | `2` (cdn) / `0` | Number of proxies (CloudFront + API Gateway) to trust for the client IP |
+| `PUBLIC_ORIGIN` | `http://localhost:3000` | `https://<custom domain>` (else `SKIP_ORIGIN_CHECK=true`) | Origin checks for CSRF/WebSocket; `https://` turns on `Secure` cookies |
+| `TRUST_PROXY_HOPS` | `0` | `0` | Proxies to trust for the client IP (API Gateway already supplies the real source IP) |
 | `RATE_LIMIT_MAX` | `300` | `600` | Requests/minute per client IP (per Lambda container; API Gateway throttling also applies) |
 | `LOG_LEVEL` | `info` | `info` | pino level; cookies and auth headers are redacted |
-| `SERVE_WEB_DIR` | – | – | Serve the static web build from the API (single-origin local/e2e use) |
+| `SERVE_WEB_DIR` | – | `/var/task/web` | Serve the static website from the API (production on Lambda, local, e2e) |
 
 ## Database (DynamoDB)
 
@@ -22,7 +22,7 @@ Validated at startup by `apps/api/src/config.ts` (zod). In AWS, the CDK stack se
 | `DYNAMODB_ENDPOINT` | – | Local endpoint, e.g. `http://localhost:8000` (DynamoDB Local) |
 | `DYNAMODB_CREATE_TABLE` | `false` | Create the table at startup if missing (local/tests only) |
 
-On Lambda, `MARKET_SECRET_ARN` and `APP_SECRET_ARN` point to Secrets Manager secrets read at cold start.
+On Lambda, `MARKET_SECRET_ARN` points to the Secrets Manager secret read at cold start.
 
 ## Authentication
 

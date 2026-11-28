@@ -4,8 +4,6 @@ import { Construct } from 'constructs';
 import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as apigw from 'aws-cdk-lib/aws-apigatewayv2';
 import * as apigwInt from 'aws-cdk-lib/aws-apigatewayv2-integrations';
-import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
-import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
 import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
@@ -18,8 +16,6 @@ import * as nodejs from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as route53 from 'aws-cdk-lib/aws-route53';
 import * as targets from 'aws-cdk-lib/aws-route53-targets';
-import * as s3 from 'aws-cdk-lib/aws-s3';
-import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subs from 'aws-cdk-lib/aws-sns-subscriptions';
@@ -31,27 +27,20 @@ export interface StockSproutProps extends cdk.StackProps {
   marketDataProvider: 'alpaca' | 'massive';
   alpacaFeed: 'sip' | 'iex' | 'delayed_sip';
   protectData: boolean;
-  /**
-   * true: CloudFront + WAF + S3 in front (recommended).
-   * false: interim mode for accounts where CloudFront is not yet enabled — the API
-   * Lambda also serves the static site, directly behind API Gateway's HTTPS endpoint.
-   */
-  cdn: boolean;
 }
 
 const ROOT = join(__dirname, '..', '..');
 
 /**
- * StockSprout — serverless deployment (us-east-1), no VPC:
+ * StockSprout — serverless deployment (us-east-1). No VPC, no CloudFront, no WAF:
  *
- *   Browser ─HTTPS─► CloudFront ─► S3                    (static Next.js export)    [cdn=true]
- *                        │ /api/*  (+ secret origin header)
- *                        ▼
- *                  API Gateway HTTP API ─► Lambda "api"   (Fastify app)
- *   EventBridge (1 min) ─► Lambda "jobs"                  (limit orders, expiries, EOD snapshots)
- *                        │
- *                        ▼
- *       DynamoDB (single table, on-demand, PITR) · Cognito · Secrets Manager
+ *   Browser ─HTTPS─► API Gateway HTTP API ─► Lambda "api"   (Fastify: REST API + static Next.js site)
+ *   EventBridge (1 min) ─► Lambda "jobs"                     (limit orders, expiries, EOD snapshots)
+ *                               │
+ *                               ▼
+ *        DynamoDB (single table, on-demand, PITR) · Cognito · Secrets Manager
+ *
+ * Optional custom domain: API Gateway regional custom domain + ACM certificate + Route 53 alias.
  */
 export class StockSproutStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props: StockSproutProps) {
@@ -83,11 +72,6 @@ export class StockSproutStack extends cdk.Stack {
         MASSIVE_API_KEY: cdk.SecretValue.unsafePlainText('REPLACE_ME'),
       },
       removalPolicy: removal,
-    });
-    const appSecret = new secretsmanager.Secret(this, 'AppSecret', {
-      secretName: `${id}/app`,
-      description: 'Shared secret CloudFront adds to API requests so the API only accepts traffic via CloudFront',
-      generateSecretString: { secretStringTemplate: '{}', generateStringKey: 'ORIGIN_VERIFY_SECRET', excludePunctuation: true, passwordLength: 40 },
     });
 
     // ------------------------------------------------------------ auth
@@ -121,12 +105,11 @@ export class StockSproutStack extends cdk.Stack {
       LOG_LEVEL: 'info',
       COOKIE_SECURE: 'true',
       ...(publicOrigin ? { PUBLIC_ORIGIN: publicOrigin } : { SKIP_ORIGIN_CHECK: 'true' }),
-      // Behind CloudFront: XFF = client, CloudFront. Without CDN, API Gateway's sourceIp is the client.
-      TRUST_PROXY_HOPS: props.cdn ? '2' : '0',
+      TRUST_PROXY_HOPS: '0', // API Gateway passes the real client IP as the source IP
       RATE_LIMIT_MAX: '600',
       DYNAMODB_TABLE: table.tableName,
       MARKET_SECRET_ARN: marketSecret.secretArn,
-      ...(props.cdn ? { APP_SECRET_ARN: appSecret.secretArn } : { SERVE_WEB_DIR: '/var/task/web' }),
+      SERVE_WEB_DIR: '/var/task/web', // the Lambda also serves the static website
       AUTH_DRIVER: 'cognito',
       COGNITO_USER_POOL_ID: userPool.userPoolId,
       COGNITO_CLIENT_ID: userPoolClient.userPoolClientId,
@@ -166,7 +149,7 @@ export class StockSproutStack extends cdk.Stack {
       ...fnDefaults,
       entry: join(ROOT, 'apps/api/src/lambda.ts'),
       handler: 'api',
-      bundling: bundlingFor(!props.cdn),
+      bundling: bundlingFor(true),
       memorySize: 1024,
       timeout: cdk.Duration.seconds(29),
       logGroup: apiLogs,
@@ -193,7 +176,6 @@ export class StockSproutStack extends cdk.Stack {
     for (const fn of [apiFn, jobsFn]) {
       table.grantReadWriteData(fn);
       marketSecret.grantRead(fn);
-      appSecret.grantRead(fn);
       fn.addToRolePolicy(new iam.PolicyStatement({
         actions: ['cognito-idp:AdminCreateUser', 'cognito-idp:AdminSetUserPassword', 'cognito-idp:AdminDeleteUser'],
         resources: [userPool.userPoolArn],
@@ -202,97 +184,25 @@ export class StockSproutStack extends cdk.Stack {
 
     const httpApi = new apigw.HttpApi(this, 'HttpApi', {
       apiName: `${id}-api`,
-      description: 'StockSprout API (only reachable usefully via CloudFront; requests without the origin secret are rejected)',
+      description: 'StockSprout website + API',
       defaultIntegration: new apigwInt.HttpLambdaIntegration('ApiIntegration', apiFn, { payloadFormatVersion: apigw.PayloadFormatVersion.VERSION_2_0 }),
       createDefaultStage: true,
     });
     const stage = httpApi.defaultStage!.node.defaultChild as apigw.CfnStage;
     stage.defaultRouteSettings = { throttlingBurstLimit: 200, throttlingRateLimit: 100 };
 
+    // ------------------------------------------------------------ optional custom domain
     let siteUrl = httpApi.apiEndpoint;
-    if (props.cdn) {
-      // ------------------------------------------------------------ static site + CDN
-      const siteBucket = new s3.Bucket(this, 'Site', {
-        blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
-        encryption: s3.BucketEncryption.S3_MANAGED,
-        enforceSSL: true,
-        removalPolicy: cdk.RemovalPolicy.DESTROY,
-        autoDeleteObjects: true,
+    if (props.domainName) {
+      const zone = route53.HostedZone.fromLookup(this, 'Zone', { domainName: props.hostedZoneName ?? props.domainName });
+      const certificate = new acm.Certificate(this, 'Cert', { domainName: props.domainName, validation: acm.CertificateValidation.fromDns(zone) });
+      const domain = new apigw.DomainName(this, 'Domain', { domainName: props.domainName, certificate });
+      new apigw.ApiMapping(this, 'DomainMapping', { api: httpApi, domainName: domain });
+      new route53.ARecord(this, 'AliasA', {
+        zone, recordName: props.domainName,
+        target: route53.RecordTarget.fromAlias(new targets.ApiGatewayv2DomainProperties(domain.regionalDomainName, domain.regionalHostedZoneId)),
       });
-
-      let zone: route53.IHostedZone | undefined;
-      let certificate: acm.ICertificate | undefined;
-      if (props.domainName) {
-        zone = route53.HostedZone.fromLookup(this, 'Zone', { domainName: props.hostedZoneName ?? props.domainName });
-        certificate = new acm.Certificate(this, 'Cert', { domainName: props.domainName, validation: acm.CertificateValidation.fromDns(zone) });
-      }
-
-      const rewrite = new cloudfront.Function(this, 'PrettyUrls', {
-        runtime: cloudfront.FunctionRuntime.JS_2_0,
-        code: cloudfront.FunctionCode.fromInline(
-          "function handler(event){var r=event.request;var u=r.uri;if(u.endsWith('/')){r.uri=u+'index.html';}else if(u.lastIndexOf('.')<u.lastIndexOf('/')){r.uri=u+'/index.html';}return r;}",
-        ),
-      });
-      const securityHeaders = new cloudfront.ResponseHeadersPolicy(this, 'SecurityHeaders', {
-        securityHeadersBehavior: {
-          contentSecurityPolicy: {
-            override: true,
-            contentSecurityPolicy: "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-          },
-          strictTransportSecurity: { override: true, accessControlMaxAge: cdk.Duration.days(365), includeSubdomains: true },
-          contentTypeOptions: { override: true },
-          frameOptions: { override: true, frameOption: cloudfront.HeadersFrameOption.DENY },
-          referrerPolicy: { override: true, referrerPolicy: cloudfront.HeadersReferrerPolicy.STRICT_ORIGIN_WHEN_CROSS_ORIGIN },
-        },
-      });
-      const apiOrigin = new origins.HttpOrigin(`${httpApi.apiId}.execute-api.${this.region}.amazonaws.com`, {
-        protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY,
-        customHeaders: { 'x-origin-verify': appSecret.secretValueFromJson('ORIGIN_VERIFY_SECRET').unsafeUnwrap() },
-        readTimeout: cdk.Duration.seconds(30),
-      });
-      const distribution = new cloudfront.Distribution(this, 'Cdn', {
-        comment: 'StockSprout',
-        defaultRootObject: 'index.html',
-        domainNames: props.domainName ? [props.domainName] : undefined,
-        certificate,
-        minimumProtocolVersion: certificate ? cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021 : undefined,
-        httpVersion: cloudfront.HttpVersion.HTTP2_AND_3,
-        priceClass: cloudfront.PriceClass.PRICE_CLASS_100,
-          defaultBehavior: {
-          origin: origins.S3BucketOrigin.withOriginAccessControl(siteBucket),
-          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
-          cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
-          responseHeadersPolicy: securityHeaders,
-          functionAssociations: [{ function: rewrite, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }],
-        },
-        additionalBehaviors: {
-          '/api/*': {
-            origin: apiOrigin,
-            viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
-            allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
-            cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
-            originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
-            responseHeadersPolicy: securityHeaders,
-          },
-        },
-        errorResponses: [{ httpStatus: 403, responseHttpStatus: 404, responsePagePath: '/404.html', ttl: cdk.Duration.minutes(1) }],
-      });
-      siteUrl = publicOrigin ?? `https://${distribution.distributionDomainName}`;
-      new cdk.CfnOutput(this, 'CloudFrontDomain', { value: distribution.distributionDomainName });
-
-      if (zone && props.domainName) {
-        new route53.ARecord(this, 'AliasA', { zone, recordName: props.domainName, target: route53.RecordTarget.fromAlias(new targets.CloudFrontTarget(distribution)) });
-        new route53.AaaaRecord(this, 'AliasAAAA', { zone, recordName: props.domainName, target: route53.RecordTarget.fromAlias(new targets.CloudFrontTarget(distribution)) });
-      }
-
-      new s3deploy.BucketDeployment(this, 'DeploySite', {
-        sources: [s3deploy.Source.asset(join(ROOT, 'apps', 'web', 'out'))],
-        destinationBucket: siteBucket,
-        distribution,
-        distributionPaths: ['/*'],
-        memoryLimit: 512,
-      });
-
+      siteUrl = `https://${props.domainName}`;
     }
 
     // ------------------------------------------------------------ monitoring
