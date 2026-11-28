@@ -1,11 +1,12 @@
 import type { FastifyInstance, LightMyRequestResponse } from 'fastify';
 import { loadConfig } from '../src/config.js';
 import { buildApp } from '../src/app.js';
-import { createPool, type Db } from '../src/db/pool.js';
+import { Ddb } from '../src/db/dynamo.js';
 import { TestProvider } from '../src/market/test-provider.js';
 import type { AppContext } from '../src/context.js';
 
-export const TEST_DB = process.env.TEST_DATABASE_URL ?? 'postgres://kid:kid@localhost:5432/kidtrade_test';
+/** DynamoDB Local endpoint (see docs/DEPLOYMENT.md#tests). */
+export const DDB_ENDPOINT = process.env.DYNAMODB_ENDPOINT ?? 'http://localhost:8000';
 
 /** Tuesday 2026-11-24 10:00 ET — regular session open. */
 export const OPEN_TIME = Date.parse('2026-11-24T15:00:00Z');
@@ -15,26 +16,22 @@ export const HOLIDAY_TIME = Date.parse('2026-11-26T16:00:00Z');
 export interface TestEnv {
   app: FastifyInstance;
   ctx: AppContext;
-  db: Db;
+  ddb: Ddb;
   provider: TestProvider;
   clock: { t: number };
   close(): Promise<void>;
 }
 
-let shared: Db | null = null;
+let tableSeq = 0;
 
 export async function setup(overrides: Record<string, string> = {}): Promise<TestEnv> {
-  shared ??= createPool(TEST_DB, { max: 20 });
-  const db = shared;
-  await db.query(`DO $$ BEGIN
-    IF to_regclass('public.users') IS NOT NULL THEN
-      PERFORM set_config('app.allow_ledger_delete', 'on', false);
-      TRUNCATE families, users, accounts, positions, orders, ledger_entries, portfolio_snapshots, watchlist,
-        achievements, lesson_progress, challenge_completions, audit_log, parental_consents, child_settings CASCADE;
-    END IF; END $$;`);
+  // A fresh table per test keeps tests isolated (DynamoDB Local creates tables instantly).
+  const table = `stocksprout_test_${process.pid}_${Date.now()}_${++tableSeq}`;
+  const ddb = new Ddb({ table, region: 'us-east-1', endpoint: DDB_ENDPOINT });
+  await ddb.ensureTable();
   const cfg = loadConfig({
     NODE_ENV: 'test', MARKET_DATA_PROVIDER: 'test', AUTH_DRIVER: 'local', SESSION_SECRET: 'test-secret-test-secret',
-    DATABASE_URL: TEST_DB, EXEC_SLIPPAGE_BPS: '0', EXEC_DEFAULT_SPREAD_BPS: '0', ...overrides,
+    DYNAMODB_TABLE: table, DYNAMODB_ENDPOINT: DDB_ENDPOINT, EXEC_SLIPPAGE_BPS: '0', EXEC_DEFAULT_SPREAD_BPS: '0', ...overrides,
   });
   const clock = { t: OPEN_TIME };
   const provider = new TestProvider();
@@ -46,13 +43,15 @@ export async function setup(overrides: Record<string, string> = {}): Promise<Tes
     clock.t += 3000;
     set(...args);
   };
-  const { app, ctx } = await buildApp(cfg, { db, provider, now: () => clock.t, background: false });
-  return { app, ctx, db, provider, clock, close: () => app.close() };
+  const { app, ctx } = await buildApp(cfg, { ddb, provider, now: () => clock.t, background: false });
+  return { app, ctx, ddb, provider, clock, close: () => app.close() };
 }
 
-export async function closeShared() {
-  await shared?.end();
-  shared = null;
+export async function closeShared() {}
+
+/** All items of one kind for an account (test assertions). */
+export async function accountItems(env: TestEnv, userId: string, prefix: string) {
+  return env.ddb.queryPrefix<Record<string, any>>(`ACCT#${userId}`, prefix);
 }
 
 /** Minimal cookie-jar client around app.inject(). */

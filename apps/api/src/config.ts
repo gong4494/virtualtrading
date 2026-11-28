@@ -33,14 +33,12 @@ const schema = z.object({
   /** If set, the API also serves the statically exported web app from this directory. */
   SERVE_WEB_DIR: z.string().optional(),
 
-  DATABASE_URL: z.string().optional(),
-  DB_HOST: z.string().optional(),
-  DB_PORT: z.coerce.number().default(5432),
-  DB_USER: z.string().optional(),
-  DB_PASSWORD: z.string().optional(),
-  DB_NAME: z.string().default('stocksprout'),
-  DB_SSL: bool(false),
-  DB_POOL_MAX: z.coerce.number().default(10),
+  /** DynamoDB table (created by CDK in AWS). */
+  DYNAMODB_TABLE: z.string().default('stocksprout'),
+  /** Local endpoint, e.g. http://localhost:8000 for DynamoDB Local. */
+  DYNAMODB_ENDPOINT: z.string().optional(),
+  /** Create the table at startup if missing (local development and tests only). */
+  DYNAMODB_CREATE_TABLE: bool(false),
 
   AUTH_DRIVER: z.enum(['local', 'cognito']).default('local'),
   SESSION_SECRET: secret,
@@ -97,11 +95,4 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     throw new Error('COGNITO_USER_POOL_ID and COGNITO_CLIENT_ID are required for AUTH_DRIVER=cognito');
   }
   return cfg;
-}
-
-export function databaseUrl(cfg: Config): string {
-  if (cfg.DATABASE_URL) return cfg.DATABASE_URL;
-  if (!cfg.DB_HOST || !cfg.DB_USER) throw new Error('Set DATABASE_URL or DB_HOST/DB_USER/DB_PASSWORD');
-  const pw = encodeURIComponent(cfg.DB_PASSWORD ?? '');
-  return `postgres://${encodeURIComponent(cfg.DB_USER)}:${pw}@${cfg.DB_HOST}:${cfg.DB_PORT}/${cfg.DB_NAME}`;
 }

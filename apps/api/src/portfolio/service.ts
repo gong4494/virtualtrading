@@ -1,7 +1,8 @@
 import Decimal from 'decimal.js';
 import type { Holding, PerformancePoint, PortfolioSummary, Quote } from '@stocksprout/shared';
 import { popularRef } from '@stocksprout/shared';
-import type { Db } from '../db/pool.js';
+import { idPrefix, type Ddb } from '../db/dynamo.js';
+import { ALL_ACCOUNTS, K, type AccountRec, type LedgerRec, type PositionRec } from '../db/model.js';
 import { etDate, etParts, etToUtc } from '../market/calendar.js';
 import type { MarketDataService } from '../market/service.js';
 
@@ -14,7 +15,7 @@ const pct = (num: Decimal, den: Decimal) => (den.isZero() ? 0 : Number(num.div(d
  * positions and live provider quotes — never from client-side values.
  */
 export class PortfolioService {
-  constructor(private db: Db, private market: MarketDataService, private now: () => number = Date.now) {}
+  constructor(private ddb: Ddb, private market: MarketDataService, private now: () => number = Date.now) {}
 
   private async quotes(symbols: string[]): Promise<Map<string, Quote>> {
     if (!symbols.length) return new Map();
@@ -26,28 +27,26 @@ export class PortfolioService {
   }
 
   async summary(userId: string): Promise<PortfolioSummary> {
-    const acct = (await this.db.query('SELECT * FROM accounts WHERE user_id = $1', [userId])).rows[0];
+    const acct = await this.ddb.get<AccountRec>(K.account(userId).PK, 'META');
     if (!acct) throw new Error('no account');
-    const positions = (await this.db.query('SELECT * FROM positions WHERE account_id = $1 ORDER BY symbol', [acct.id])).rows;
+    const positions = await this.ddb.queryPrefix<PositionRec>(`ACCT#${userId}`, 'POS#');
 
     const sessionDate = this.market.sessionDate(new Date(this.now()));
     const dayStart = etToUtc(sessionDate, 0);
-    const resetToday = new Date(acct.epoch_started_at) >= dayStart;
+    const resetToday = new Date(acct.epochStartedAt) >= dayStart;
     const todays = resetToday
       ? []
-      : (await this.db.query(
-          `SELECT kind, symbol, quantity, amount, price FROM ledger_entries WHERE account_id = $1 AND epoch = $2 AND created_at >= $3 AND kind IN ('buy','sell')`,
-          [acct.id, acct.epoch, dayStart],
-        )).rows;
-    const realizedRow = (await this.db.query(
-      'SELECT COALESCE(sum(realized_pl), 0) AS r FROM ledger_entries WHERE account_id = $1 AND epoch = $2', [acct.id, acct.epoch],
-    )).rows[0];
+      : (await this.ddb.query<LedgerRec>({
+          KeyConditionExpression: 'PK = :pk AND SK BETWEEN :a AND :b',
+          FilterExpression: 'epoch = :e AND (kind = :buy OR kind = :sell)',
+          ExpressionAttributeValues: { ':pk': `ACCT#${userId}`, ':a': `LED#${idPrefix(dayStart.getTime())}`, ':b': 'LED#~', ':e': acct.epoch, ':buy': 'buy', ':sell': 'sell' },
+        }));
 
-    const symbols = [...new Set([...positions.map((p) => p.symbol), ...todays.map((t) => t.symbol)])];
+    const symbols = [...new Set([...positions.map((p) => p.symbol), ...todays.map((t) => t.symbol!).filter(Boolean)])];
     const quotes = await this.quotes(symbols);
     const cash = new Decimal(acct.cash);
-    const reserved = new Decimal(acct.reserved_cash);
-    const starting = new Decimal(acct.starting_balance);
+    const reserved = new Decimal(acct.reservedCash);
+    const starting = new Decimal(acct.startingBalance);
 
     // Reconstruct holdings & cash at the start of the session from today's ledger.
     let cashStart = resetToday ? starting : cash;
@@ -55,6 +54,7 @@ export class PortfolioService {
     if (!resetToday) {
       for (const t of todays) {
         cashStart = cashStart.minus(t.amount);
+        if (!t.symbol || !t.quantity) continue;
         const q = new Decimal(t.quantity);
         const cur = qtyStart.get(t.symbol) ?? new Decimal(0);
         qtyStart.set(t.symbol, t.kind === 'buy' ? cur.minus(q) : cur.plus(q));
@@ -71,7 +71,7 @@ export class PortfolioService {
     for (const p of positions) {
       const q = quotes.get(p.symbol);
       const qty = new Decimal(p.quantity);
-      const basis = new Decimal(p.cost_basis);
+      const basis = new Decimal(p.costBasis);
       const avg = qty.isZero() ? new Decimal(0) : basis.div(qty);
       const price = q?.price ?? null;
       if (price === null) missing.push(p.symbol);
@@ -96,7 +96,7 @@ export class PortfolioService {
         unrealizedPlPct: pct(mv.minus(basis), basis),
         dayPl: r2(dayPl),
         allocationPct: 0,
-        openedAt: new Date(p.opened_at).toISOString(),
+        openedAt: p.openedAt,
         priceUpdatedAt: q?.updatedAt ?? null,
       });
     }
@@ -111,13 +111,13 @@ export class PortfolioService {
       if (prev) baseline = baseline.plus(q.mul(prev));
       else {
         const pos = positions.find((p) => p.symbol === sym);
-        if (pos) baseline = baseline.plus(new Decimal(pos.cost_basis).div(pos.quantity).mul(q));
+        if (pos) baseline = baseline.plus(new Decimal(pos.costBasis).div(pos.quantity).mul(q));
       }
     }
     const dayPl = total.minus(baseline);
 
     return {
-      accountId: acct.id,
+      accountId: acct.userId,
       startingBalance: r2(starting),
       cash: r2(cash),
       reservedCash: r2(reserved),
@@ -129,7 +129,7 @@ export class PortfolioService {
       totalReturnPct: pct(total.minus(starting), starting),
       dayPl: r2(dayPl),
       dayPlPct: pct(dayPl, baseline),
-      realizedPl: r2(new Decimal(realizedRow.r)),
+      realizedPl: r2(new Decimal(acct.realizedPl ?? 0)),
       holdings: rows.sort((a, b) => b.marketValue - a.marketValue),
       pricesAsOf: pricesAsOf ? new Date(pricesAsOf).toISOString() : null,
       missingPrices: missing,
@@ -137,35 +137,34 @@ export class PortfolioService {
     };
   }
 
-  /** Total value for many accounts at once (leaderboards, snapshots). */
-  async valueAccounts(accountIds: string[]): Promise<Map<string, { total: Decimal; cash: Decimal; starting: Decimal; holdings: number; epoch: number; epochStartedAt: Date }>> {
+  /** Total value for many accounts at once (leaderboards, snapshots). Keys are user ids. */
+  async valueAccounts(userIds: string[]): Promise<Map<string, { total: Decimal; cash: Decimal; starting: Decimal; holdings: number; epoch: number; epochStartedAt: Date }>> {
     const out = new Map<string, { total: Decimal; cash: Decimal; starting: Decimal; holdings: number; epoch: number; epochStartedAt: Date }>();
-    if (!accountIds.length) return out;
-    const accts = (await this.db.query('SELECT * FROM accounts WHERE id = ANY($1)', [accountIds])).rows;
-    const pos = (await this.db.query('SELECT * FROM positions WHERE account_id = ANY($1)', [accountIds])).rows;
-    const quotes = await this.quotes([...new Set(pos.map((p) => p.symbol))]);
-    for (const a of accts) {
-      out.set(a.id, { total: new Decimal(a.cash), cash: new Decimal(a.cash), starting: new Decimal(a.starting_balance), holdings: 0, epoch: a.epoch, epochStartedAt: new Date(a.epoch_started_at) });
-    }
-    for (const p of pos) {
-      const e = out.get(p.account_id)!;
-      const px = quotes.get(p.symbol)?.price;
-      const value = px ? new Decimal(p.quantity).mul(px) : new Decimal(p.cost_basis);
-      e.total = e.total.plus(value);
-      e.holdings++;
+    if (!userIds.length) return out;
+    const loaded = await Promise.all(userIds.map(async (id) => ({
+      acct: await this.ddb.get<AccountRec>(K.account(id).PK, 'META', false),
+      pos: await this.ddb.queryPrefix<PositionRec>(`ACCT#${id}`, 'POS#'),
+    })));
+    const quotes = await this.quotes([...new Set(loaded.flatMap((l) => l.pos.map((p) => p.symbol)))]);
+    for (const { acct, pos } of loaded) {
+      if (!acct) continue;
+      let total = new Decimal(acct.cash);
+      for (const p of pos) {
+        const px = quotes.get(p.symbol)?.price;
+        total = total.plus(px ? new Decimal(p.quantity).mul(px) : new Decimal(p.costBasis));
+      }
+      out.set(acct.userId, { total, cash: new Decimal(acct.cash), starting: new Decimal(acct.startingBalance), holdings: pos.length, epoch: acct.epoch, epochStartedAt: new Date(acct.epochStartedAt) });
     }
     return out;
   }
 
   async performance(userId: string): Promise<PerformancePoint[]> {
-    const acct = (await this.db.query('SELECT * FROM accounts WHERE user_id = $1', [userId])).rows[0];
-    const snaps = (await this.db.query(
-      'SELECT trade_date, total_value FROM portfolio_snapshots WHERE account_id = $1 AND epoch = $2 ORDER BY trade_date', [acct.id, acct.epoch],
-    )).rows;
+    const acct = (await this.ddb.get<AccountRec>(K.account(userId).PK, 'META'))!;
+    const snaps = await this.ddb.queryPrefix<{ date: string; totalValue: string }>(`ACCT#${userId}`, K.snapPrefix(acct.epoch));
     const points: PerformancePoint[] = [];
-    const startDate = etDate(new Date(acct.epoch_started_at));
-    if (!snaps.length || snaps[0].trade_date > startDate) points.push({ date: startDate, value: Number(acct.starting_balance) });
-    for (const s of snaps) points.push({ date: s.trade_date, value: Number(s.total_value) });
+    const startDate = etDate(new Date(acct.epochStartedAt));
+    if (!snaps.length || snaps[0]!.date > startDate) points.push({ date: startDate, value: Number(acct.startingBalance) });
+    for (const s of snaps) points.push({ date: s.date, value: Number(s.totalValue) });
     const live = await this.summary(userId);
     const today = etDate(new Date(this.now()));
     const last = points[points.length - 1];
@@ -176,16 +175,12 @@ export class PortfolioService {
 
   /** Store end-of-day values for every account (called after the close). */
   async recordSnapshots(tradeDate: string): Promise<number> {
-    const ids = (await this.db.query('SELECT id FROM accounts')).rows.map((r) => r.id as string);
+    const ids = (await this.ddb.query<{ userId: string }>({ IndexName: 'GSI2', KeyConditionExpression: 'GSI2PK = :p', ExpressionAttributeValues: { ':p': ALL_ACCOUNTS } })).map((a) => a.userId);
     let n = 0;
-    for (let i = 0; i < ids.length; i += 200) {
-      const values = await this.valueAccounts(ids.slice(i, i + 200));
+    for (let i = 0; i < ids.length; i += 50) {
+      const values = await this.valueAccounts(ids.slice(i, i + 50));
       for (const [id, v] of values) {
-        await this.db.query(
-          `INSERT INTO portfolio_snapshots (account_id, epoch, trade_date, total_value, cash) VALUES ($1,$2,$3,$4,$5)
-           ON CONFLICT (account_id, epoch, trade_date) DO UPDATE SET total_value = EXCLUDED.total_value, cash = EXCLUDED.cash, created_at = now()`,
-          [id, v.epoch, tradeDate, v.total.toDecimalPlaces(4).toString(), v.cash.toString()],
-        );
+        await this.ddb.put({ ...K.snapshot(id, v.epoch, tradeDate), date: tradeDate, epoch: v.epoch, totalValue: v.total.toDecimalPlaces(4).toString(), cash: v.cash.toString(), createdAt: new Date(this.now()).toISOString() });
         n++;
       }
     }

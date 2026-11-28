@@ -9,20 +9,20 @@ Validated at startup by `apps/api/src/config.ts` (zod). In AWS, the CDK stack se
 | `NODE_ENV` | `development` | `production` | `test` enables test-only routes/provider (never in prod) |
 | `PORT` / `HOST` | `4000` / `0.0.0.0` | `4000` | Listen address |
 | `PUBLIC_ORIGIN` | `http://localhost:3000` | `https://<domain or cloudfront>` | Origin checks for CSRF/WebSocket; `https://` turns on `Secure` cookies |
-| `TRUST_PROXY_HOPS` | `0` | `2` | Number of proxies (CloudFront + ALB) to trust for the client IP |
-| `RATE_LIMIT_MAX` | `300` | `300` | Requests/minute per client IP (WAF adds edge limits) |
+| `TRUST_PROXY_HOPS` | `0` | `2` (cdn) / `0` | Number of proxies (CloudFront + API Gateway) to trust for the client IP |
+| `RATE_LIMIT_MAX` | `300` | `600` | Requests/minute per client IP (per Lambda container; API Gateway throttling also applies) |
 | `LOG_LEVEL` | `info` | `info` | pino level; cookies and auth headers are redacted |
 | `SERVE_WEB_DIR` | – | – | Serve the static web build from the API (single-origin local/e2e use) |
 
-## Database
+## Database (DynamoDB)
 
 | Variable | Default | Description |
 |---|---|---|
-| `DATABASE_URL` | – | Full Postgres URL (local) |
-| `DB_HOST`, `DB_PORT`, `DB_NAME` | –, `5432`, `stocksprout` | Used when `DATABASE_URL` is unset (prod) |
-| `DB_USER`, `DB_PASSWORD` | – | **Secret** (RDS-generated secret) |
-| `DB_SSL` | `false` | `true` in prod (TLS to RDS) |
-| `DB_POOL_MAX` | `10` | Pool size |
+| `DYNAMODB_TABLE` | `stocksprout` | Table name (set by CDK to `<stack>-data`) |
+| `DYNAMODB_ENDPOINT` | – | Local endpoint, e.g. `http://localhost:8000` (DynamoDB Local) |
+| `DYNAMODB_CREATE_TABLE` | `false` | Create the table at startup if missing (local/tests only) |
+
+On Lambda, `MARKET_SECRET_ARN` and `APP_SECRET_ARN` point to Secrets Manager secrets read at cold start.
 
 ## Authentication
 

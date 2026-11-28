@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { closeShared, family, HOLIDAY_TIME, loginChild, makeChild, orderId, setup, type TestEnv } from './helpers.js';
+import { accountItems, closeShared, family, HOLIDAY_TIME, loginChild, makeChild, orderId, setup, type TestEnv } from './helpers.js';
 
 let env: TestEnv;
 let kid: Awaited<ReturnType<typeof family>>['kid'];
@@ -30,8 +30,8 @@ describe('market orders', () => {
     expect(p.holdings[0]).toMatchObject({ symbol: 'AAPL', quantity: 10, costBasis: 2001, price: 200 });
     const ledger = (await kid.get('/api/ledger')).body.ledger;
     expect(ledger[0]).toMatchObject({ kind: 'buy', symbol: 'AAPL', quantity: 10, price: 200.1, amount: -2001, cashAfter: 97999 });
-    const snap = await env.db.query('SELECT quote_snapshot FROM orders WHERE id = $1', [r.body.order.id]);
-    expect(snap.rows[0].quote_snapshot).toMatchObject({ ask: 200.1, bid: 199.9, basis: 'ask', feed: 'test' });
+    const snap = await env.ddb.get<any>(`ACCT#${fam.child.id}`, `ORD#${r.body.order.id}`);
+    expect(snap.quoteSnapshot).toMatchObject({ ask: 200.1, bid: 199.9, basis: 'ask', feed: 'test' });
   });
 
   it('applies configurable slippage', async () => {
@@ -237,8 +237,9 @@ describe('concurrency', () => {
     const p = await portfolio();
     expect(p.cash).toBeCloseTo(100000 - 4 * 20010, 2);
     expect(p.cash).toBeGreaterThanOrEqual(0);
-    const sum = await env.db.query('SELECT sum(amount) s, min(cash_after) m FROM ledger_entries');
-    expect(Number(sum.rows[0].s)).toBeCloseTo(p.cash, 2);
+    const ledger = await accountItems(env, fam.child.id, 'LED#');
+    expect(ledger.reduce((s, l) => s + Number(l.amount), 0)).toBeCloseTo(p.cash, 2);
+    expect(Math.min(...ledger.map((l) => Number(l.cashAfter)))).toBeGreaterThanOrEqual(0);
   });
 
   it('parallel sells cannot sell the same shares twice', async () => {

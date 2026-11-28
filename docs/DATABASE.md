@@ -1,39 +1,55 @@
-# Database schema (PostgreSQL 16)
+# Data model (Amazon DynamoDB)
 
-Source of truth: [`apps/api/src/db/migrations/001_init.sql`](../apps/api/src/db/migrations/001_init.sql). Migrations run automatically at API start, guarded by an advisory lock.
+One table (`<stack>-data`, on-demand billing, point-in-time recovery enabled, deletion protection) with two sparse global secondary indexes. The code is in [`apps/api/src/db/model.ts`](../apps/api/src/db/model.ts) (key layout) and [`dynamo.ts`](../apps/api/src/db/dynamo.ts) (client and helpers).
 
-```mermaid
-erDiagram
-  families ||--o{ users : has
-  users ||--o| child_settings : "child controls"
-  users ||--o| accounts : "child account"
-  users ||--o{ parental_consents : gives
-  accounts ||--o{ positions : holds
-  accounts ||--o{ orders : places
-  accounts ||--o{ ledger_entries : records
-  accounts ||--o{ portfolio_snapshots : "daily value"
-  orders ||--o{ ledger_entries : fills
-  users ||--o{ watchlist : watches
-  users ||--o{ achievements : earns
-  users ||--o{ lesson_progress : learns
-  users ||--o{ challenge_completions : completes
-  users ||--o{ audit_log : "actor/target"
-```
+| Entity | PK | SK | GSI1 (PK / SK) | GSI2 (PK / SK) |
+|---|---|---|---|---|
+| Family | `FAM#<familyId>` | `META` | | |
+| Audit entry | `FAM#<familyId>` | `AUDIT#<id>` | | |
+| User (parents & kids; kids carry parental controls) | `USER#<userId>` | `META` | `FAM#<familyId>` / `USER#<createdAt>#<id>` | `LBOPT` / `<id>` *(only when opted in to the global leaderboard)* |
+| Parental consent | `USER#<parentId>` | `CONSENT#<id>` | | |
+| Watchlist | `USER#<userId>` | `WATCH#<symbol>` | | |
+| Achievement | `USER#<userId>` | `ACH#<code>` | | |
+| Lesson progress | `USER#<userId>` | `LESSON#<slug>` | | |
+| Daily challenge | `USER#<userId>` | `CHAL#<yyyy-mm-dd>` | | |
+| Account (cash, reservations, version) | `ACCT#<userId>` | `META` | | `ACCOUNTS` / `<userId>` |
+| Position | `ACCT#<userId>` | `POS#<symbol>` | | |
+| Order | `ACCT#<userId>` | `ORD#<orderId>` | `OPENORD` / `<orderId>` *(only while open)* | |
+| Idempotency key | `ACCT#<userId>` | `COID#<clientOrderId>` | | |
+| Ledger entry | `ACCT#<userId>` | `LED#<id>` | | |
+| Daily snapshot | `ACCT#<userId>` | `SNAP#<epoch>#<date>` | | |
+| Unique email / auth subject / family username / family code | `UNIQ#EMAIL#…`, `UNIQ#SUBJ#…`, `UNIQ#FAMUSER#…`, `UNIQ#FCODE#…` | `META` | | |
 
-| Table | Purpose / key columns |
+Ids are **time-sortable** (21 base-36 characters: milliseconds followed by random characters). Sorting order, ledger and audit keys therefore sorts them chronologically, and "today's orders" is a simple key-range query.
+
+## Access patterns
+
+| Need | How |
 |---|---|
-| `families` | `family_code` (e.g. `OTTER482`) that kids type to sign in |
-| `users` | `role` parent/child, `username` (unique per family), `email` (**parents only**, enforced by a CHECK), `display_name` (nickname), `avatar`, `auth_subject` (Cognito username), `password_hash` (local driver only) |
-| `parental_consents` | Consent version, statement text, hashed IP, timestamp; one row at family sign-up and one per child created |
-| `child_settings` | Parent controls: `starting_balance`, `max_order_value`, `daily_trade_limit`, `leaderboard_opt_in` (default **off**), `trading_enabled` |
-| `accounts` | `cash`, `reserved_cash` (held for open limit buys), `starting_balance`, `epoch` (bumped on reset). CHECKs: `cash ≥ 0`, `reserved_cash ≤ cash` |
-| `positions` | `quantity NUMERIC(20,6)` (fractional), `reserved_qty` (held for open limit sells), `cost_basis` (average-cost method). CHECKs: `quantity > 0`, `reserved_qty ≤ quantity` |
-| `orders` | `client_order_id` UNIQUE per account (idempotency), side/type/TIF, `quantity` or `notional`, `limit_price`, `status`, `reject_reason`, `reserved_amount`, fill fields, `quote_snapshot` JSONB (the exact quote used) |
-| `ledger_entries` | **Append-only** (trigger blocks UPDATE/DELETE, except a parent-requested data deletion): `kind` deposit/buy/sell/reset, `amount` (signed cash delta), `cash_after`, `realized_pl` |
-| `portfolio_snapshots` | End-of-day total value per account/epoch (performance chart, weekly competition) |
-| `watchlist`, `achievements`, `lesson_progress`, `challenge_completions` | Kid activity |
-| `audit_log` | Logins, child creation/settings/reset/password/delete, with actor/target and hashed IP |
+| Sign in (kid) | `UNIQ#FCODE` → family, `UNIQ#FAMUSER` → user |
+| Sign in (parent) / session | `UNIQ#EMAIL` / `UNIQ#SUBJ` → user |
+| Family's kids | GSI1 `FAM#<id>` |
+| Portfolio | `ACCT#<id>` with `META` + `POS#` |
+| Order history / ledger | `ACCT#<id>`, `ORD#` / `LED#`, newest first |
+| Limit-order matcher | GSI1 `OPENORD` (sparse: only open orders) |
+| End-of-day snapshots | GSI2 `ACCOUNTS` |
+| Global leaderboard | GSI2 `LBOPT` (sparse: parent opt-in only) |
+| Family audit log | `FAM#<id>`, `AUDIT#`, newest first |
 
-Money is stored as `NUMERIC` (never floating point) and handled with `decimal.js`. Cash is settled to the cent; share quantities keep 6 decimals.
+## Integrity guarantees (replacing SQL constraints and row locks)
 
-**Integrity guarantees:** the CHECK constraints above, account-row locking per trade, unique client order IDs, an immutable ledger, and an invariant covered by tests: Σ ledger amounts = cash.
+- **Optimistic concurrency per account.** Every change to a kid's money or holdings is one `TransactWriteItems` call whose first item rewrites the account with `version + 1`, conditional on the version that was read. Concurrent requests for the same account conflict; the loser re-reads and retries (up to 25 times with jitter). Covered by tests: 12 parallel orders against $100k never overspend, and parallel sells never sell the same shares twice.
+- **Validated before writing.** Balances are checked in code (cash ≥ 0, reserved cash ≤ cash, reserved shares ≤ shares). Because of the version condition, the check and the write are atomic.
+- **Idempotency.** The `COID#<clientOrderId>` item is created with `attribute_not_exists` in the same transaction as the order, so a retried request returns the original order.
+- **Order state changes** (fill, cancel, expire) are conditional on `status = 'open'`, so an order can't be filled twice or filled after being cancelled.
+- **Uniqueness** (emails, usernames per family, family codes, auth subjects) uses `UNIQ#` items created with `attribute_not_exists`.
+- **Ledger** entries are only ever created (`attribute_not_exists`), never updated. The app has no update path for them. Point-in-time recovery provides 35 days of restorable history. Invariant covered by tests: Σ ledger amounts = cash.
+- **Money** is stored as exact decimal strings and handled with `decimal.js` (never floating point).
+
+## Deleting a child (parental right to delete)
+
+All `USER#<id>` and `ACCT#<id>` items plus the child's `UNIQ#` items are removed with batch deletes, and the action is recorded in the family's audit log.
+
+## Local development & tests
+
+[DynamoDB Local](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/DynamoDBLocal.html): `docker run -p 8000:8000 amazon/dynamodb-local`, then set `DYNAMODB_ENDPOINT=http://localhost:8000 DYNAMODB_CREATE_TABLE=true`. Each test creates its own table.

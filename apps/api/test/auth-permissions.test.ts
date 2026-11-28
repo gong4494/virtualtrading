@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { Client, closeShared, family, loginChild, makeChild, makeParent, orderId, setup, type TestEnv } from './helpers.js';
+import { accountItems, Client, closeShared, family, loginChild, makeChild, makeParent, orderId, setup, type TestEnv } from './helpers.js';
 
 let env: TestEnv;
 beforeEach(async () => {
@@ -16,8 +16,8 @@ describe('registration & authentication', () => {
     expect(user.familyCode).toMatch(/^[A-Z]+\d{3}$/);
     const me = await client.get('/api/auth/me');
     expect(me.body.user.email).toBe('mom@example.com');
-    const consent = await env.db.query('SELECT * FROM parental_consents');
-    expect(consent.rowCount).toBe(1);
+    const consent = await env.ddb.queryPrefix(`USER#${user.id}`, 'CONSENT#');
+    expect(consent).toHaveLength(1);
   });
 
   it('requires parental consent and strong passwords', async () => {
@@ -46,17 +46,17 @@ describe('registration & authentication', () => {
     const me = await kid.get('/api/auth/me');
     expect(me.body.user.role).toBe('child');
     expect(me.body.user.email).toBeNull();
-    const row = await env.db.query("SELECT email FROM users WHERE role = 'child'");
-    expect(row.rows[0].email).toBeNull();
+    const row = await env.ddb.get<any>(`USER#${child.id}`, 'META');
+    expect(row.email).toBeNull();
   });
 
   it('gives each new child exactly $100,000 virtual cash recorded in the ledger', async () => {
     const { client } = await makeParent(env.app);
-    await makeChild(client, 'ana');
-    const acct = await env.db.query('SELECT cash, starting_balance FROM accounts');
-    expect(Number(acct.rows[0].cash)).toBe(100000);
-    const ledger = await env.db.query("SELECT kind, amount FROM ledger_entries");
-    expect(ledger.rows).toEqual([{ kind: 'deposit', amount: '100000.0000' }]);
+    const child = await makeChild(client, 'ana');
+    const acct = await env.ddb.get<any>(`ACCT#${child.id}`, 'META');
+    expect(Number(acct.cash)).toBe(100000);
+    const ledger = await accountItems(env, child.id, 'LED#');
+    expect(ledger.map((l) => [l.kind, Number(l.amount)])).toEqual([['deposit', 100000]]);
   });
 
   it('refreshes an expired access token using the refresh cookie', async () => {
@@ -134,7 +134,8 @@ describe('parent and child permissions', () => {
     expect(audit).toEqual(expect.arrayContaining(['child.create', 'child.settings', 'child.reset']));
     const del = await parent.client.del(`/api/family/children/${child.id}`);
     expect(del.statusCode).toBe(200);
-    expect((await env.db.query('SELECT count(*)::int n FROM ledger_entries')).rows[0].n).toBe(0);
+    expect(await accountItems(env, child.id, '')).toHaveLength(0);
+    expect(await env.ddb.queryPrefix(`USER#${child.id}`, '')).toHaveLength(0);
   });
 
   it('parent can reset a kid password', async () => {

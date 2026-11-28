@@ -1,66 +1,65 @@
+import { randomUUID } from 'node:crypto';
 import Decimal from 'decimal.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { ChildProfile } from '@stocksprout/shared';
 import { AVATARS, CONSENT_VERSION, type AppContext } from '../context.js';
 import { takePendingHash } from '../auth/drivers.js';
-import { withTx } from '../db/pool.js';
-import { audit } from '../lib/audit.js';
+import { cancelledIndexes, newId } from '../db/dynamo.js';
+import { ALL_ACCOUNTS, K, LEADERBOARD_OPT_IN, type AccountRec, type LedgerRec, type OrderRec, type UserRec } from '../db/model.js';
+import { audit, auditItem } from '../lib/audit.js';
 import { AppError } from '../lib/errors.js';
 import { hashIp } from '../lib/hash.js';
 import { toOrder } from '../trading/engine.js';
 import { ledgerRow } from './trading.js';
 
-type Row = Record<string, any>;
-
-export function toChildProfile(r: Row): ChildProfile {
+export function toChildProfile(r: UserRec): ChildProfile {
   return {
-    id: r.id, role: 'child', username: r.username, displayName: r.display_name, avatar: r.avatar, familyId: r.family_id,
-    familyCode: r.family_code, startingBalance: Number(r.starting_balance), maxOrderValue: r.max_order_value === null ? null : Number(r.max_order_value),
-    dailyTradeLimit: r.daily_trade_limit, leaderboardOptIn: r.leaderboard_opt_in, tradingEnabled: r.trading_enabled,
-    createdAt: new Date(r.created_at).toISOString(),
+    id: r.id, role: 'child', username: r.username, displayName: r.displayName, avatar: r.avatar, familyId: r.familyId,
+    familyCode: r.familyCode, startingBalance: Number(r.startingBalance), maxOrderValue: r.maxOrderValue ? Number(r.maxOrderValue) : null,
+    dailyTradeLimit: r.dailyTradeLimit ?? 25, leaderboardOptIn: !!r.leaderboardOptIn, tradingEnabled: r.tradingEnabled !== false,
+    createdAt: r.createdAt,
   };
 }
 
 const CHILD_CONSENT = 'As the parent or legal guardian, I consent to creating this child profile and to the collection of the limited information described in the children’s privacy notice (a nickname, username and in-app activity).';
 
 export function registerFamilyRoutes(app: FastifyInstance, ctx: AppContext) {
-  const { db, auth, sessions, engine, portfolio, games } = ctx;
+  const { ddb, auth, sessions, engine, portfolio, games } = ctx;
   const parent = { preHandler: sessions.require('parent') };
+  const nowIso = () => new Date(ctx.now()).toISOString();
+
+  const familyMembers = (familyId: string) =>
+    ddb.query<UserRec>({ IndexName: 'GSI1', KeyConditionExpression: 'GSI1PK = :p', ExpressionAttributeValues: { ':p': `FAM#${familyId}` } });
 
   /** Strict account isolation: a parent can only reach children in their own family. */
-  async function ownChild(req: FastifyRequest): Promise<Row> {
+  async function ownChild(req: FastifyRequest): Promise<UserRec> {
     const { id } = z.object({ id: z.string().uuid() }).parse(req.params);
-    const r = await db.query(
-      `SELECT u.*, f.family_code, cs.* , u.id AS id, u.created_at AS created_at FROM users u
-       JOIN families f ON f.id = u.family_id JOIN child_settings cs ON cs.user_id = u.id
-       WHERE u.id = $1 AND u.family_id = $2 AND u.role = 'child'`,
-      [id, req.user!.familyId],
-    );
-    if (!r.rows[0]) throw new AppError(404, 'NOT_FOUND', 'Child profile not found.');
-    return r.rows[0];
+    const u = await ddb.get<UserRec>(K.user(id).PK, 'META');
+    if (!u || u.role !== 'child' || u.familyId !== req.user!.familyId) throw new AppError(404, 'NOT_FOUND', 'Child profile not found.');
+    return u;
   }
 
+  const who = (req: FastifyRequest) => ({ familyId: req.user!.familyId, actor: req.user!.id, actorName: req.user!.displayName, ipHash: hashIp(req.ip) });
+
   app.get('/api/family', parent, async (req) => {
-    const fam = (await db.query('SELECT id, name, family_code FROM families WHERE id = $1', [req.user!.familyId])).rows[0];
-    const kids = (await db.query(
-      `SELECT u.*, f.family_code, cs.*, u.id AS id, u.created_at AS created_at, a.id AS account_id FROM users u
-       JOIN families f ON f.id = u.family_id JOIN child_settings cs ON cs.user_id = u.id JOIN accounts a ON a.user_id = u.id
-       WHERE u.family_id = $1 AND u.role = 'child' ORDER BY u.created_at`, [req.user!.familyId],
-    )).rows;
-    const values = await portfolio.valueAccounts(kids.map((k) => k.account_id));
-    const lessons = (await db.query('SELECT user_id, count(*)::int n FROM lesson_progress WHERE user_id = ANY($1) GROUP BY user_id', [kids.map((k) => k.id)])).rows;
-    const badges = (await db.query('SELECT user_id, count(*)::int n FROM achievements WHERE user_id = ANY($1) GROUP BY user_id', [kids.map((k) => k.id)])).rows;
+    const fam = (await ddb.get<{ id: string; name: string; familyCode: string }>(K.family(req.user!.familyId).PK, 'META'))!;
+    const kids = (await familyMembers(req.user!.familyId)).filter((u) => u.role === 'child').sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const values = await portfolio.valueAccounts(kids.map((k) => k.id));
+    const counts = await Promise.all(kids.map(async (k) => ({
+      lessons: (await ddb.queryPrefix(`USER#${k.id}`, 'LESSON#')).length,
+      badges: (await ddb.queryPrefix(`USER#${k.id}`, 'ACH#')).length,
+    })));
     return {
-      family: { id: fam.id, name: fam.name, familyCode: fam.family_code },
-      children: kids.map((k) => {
-        const v = values.get(k.account_id);
+      family: { id: fam.id, name: fam.name, familyCode: fam.familyCode },
+      children: kids.map((k, i) => {
+        const v = values.get(k.id);
         const total = v ? Number(v.total.toDecimalPlaces(2)) : 0;
         const start = v ? Number(v.starting) : 0;
         return {
           ...toChildProfile(k), totalValue: total, totalPl: Number((total - start).toFixed(2)),
           returnPct: start ? Number((((total - start) / start) * 100).toFixed(2)) : 0, holdings: v?.holdings ?? 0,
-          lessonsCompleted: lessons.find((l) => l.user_id === k.id)?.n ?? 0, badges: badges.find((b) => b.user_id === k.id)?.n ?? 0,
+          lessonsCompleted: counts[i]!.lessons, badges: counts[i]!.badges,
         };
       }),
     };
@@ -76,37 +75,46 @@ export function registerFamilyRoutes(app: FastifyInstance, ctx: AppContext) {
       consent: z.literal(true),
     }).parse(req.body);
 
-    const count = (await db.query("SELECT count(*)::int n FROM users WHERE family_id = $1 AND role = 'child'", [req.user!.familyId])).rows[0].n;
-    if (count >= 10) throw new AppError(400, 'TOO_MANY_CHILDREN', 'A family can have up to 10 kid profiles.');
-    const exists = await db.query('SELECT 1 FROM users WHERE family_id = $1 AND username = $2', [req.user!.familyId, body.username]);
-    if (exists.rowCount) throw new AppError(409, 'USERNAME_TAKEN', 'That username is already used in your family.');
+    const familyId = req.user!.familyId;
+    const kids = (await familyMembers(familyId)).filter((u) => u.role === 'child');
+    if (kids.length >= 10) throw new AppError(400, 'TOO_MANY_CHILDREN', 'A family can have up to 10 kid profiles.');
+    if (await ddb.get(K.uniqFamUser(familyId, body.username).PK, 'META')) throw new AppError(409, 'USERNAME_TAKEN', 'That username is already used in your family.');
 
-    const starting = new Decimal(body.startingBalance ?? ctx.cfg.DEFAULT_STARTING_BALANCE).toDecimalPlaces(2);
+    const starting = new Decimal(body.startingBalance ?? ctx.cfg.DEFAULT_STARTING_BALANCE).toDecimalPlaces(2).toString();
     const { subject } = await auth.createChild(body.password);
-    const child = await withTx(db, async (tx) => {
-      const u = (await tx.query(
-        `INSERT INTO users (family_id, role, username, display_name, avatar, auth_subject, password_hash)
-         VALUES ($1, 'child', $2, $3, $4, $5, $6) RETURNING *`,
-        [req.user!.familyId, body.username, body.displayName, body.avatar, subject, takePendingHash(subject)],
-      )).rows[0];
-      await tx.query('INSERT INTO child_settings (user_id, starting_balance) VALUES ($1, $2)', [u.id, starting.toString()]);
-      const at = new Date(ctx.now());
-      const a = (await tx.query('INSERT INTO accounts (user_id, cash, starting_balance, epoch_started_at, created_at) VALUES ($1, $2, $2, $3, $3) RETURNING *',
-        [u.id, starting.toString(), at])).rows[0];
-      await tx.query(`INSERT INTO ledger_entries (account_id, epoch, kind, amount, cash_after, memo, created_at) VALUES ($1, 1, 'deposit', $2, $2, 'Starting virtual cash', $3)`,
-        [a.id, starting.toString(), at]);
-      await tx.query('INSERT INTO parental_consents (parent_user_id, child_user_id, consent_version, statement, ip_hash) VALUES ($1, $2, $3, $4, $5)',
-        [req.user!.id, u.id, CONSENT_VERSION, CHILD_CONSENT, hashIp(req.ip)]);
-      await audit(tx, { actor: req.user!.id, target: u.id, action: 'child.create', details: { startingBalance: starting.toString() }, ipHash: hashIp(req.ip) });
-      return u;
-    }).catch(async (err) => {
+    const id = randomUUID();
+    const now = nowIso();
+    const child: UserRec = {
+      ...K.user(id), id, familyId, familyCode: req.user!.familyCode, role: 'child', username: body.username, email: null,
+      displayName: body.displayName, avatar: body.avatar, authSubject: subject, passwordHash: takePendingHash(subject), disabled: false,
+      createdAt: now, updatedAt: now, startingBalance: starting, maxOrderValue: null, dailyTradeLimit: 25, leaderboardOptIn: false, tradingEnabled: true,
+      GSI1PK: `FAM#${familyId}`, GSI1SK: `USER#${now}#${id}`,
+    };
+    const account: AccountRec & { GSI2PK: string; GSI2SK: string } = {
+      ...K.account(id), userId: id, cash: starting, reservedCash: '0', startingBalance: starting, realizedPl: '0', epoch: 1, epochStartedAt: now,
+      version: 1, filledCount: 0, limitFilledCount: 0, buyCount: 0, createdAt: now, GSI2PK: ALL_ACCOUNTS, GSI2SK: id,
+    };
+    const ledgerId = newId(ctx.now());
+    const deposit: LedgerRec = {
+      ...K.ledger(id, ledgerId), id: ledgerId, epoch: 1, orderId: null, kind: 'deposit', symbol: null, quantity: null, price: null,
+      amount: starting, cashAfter: starting, realizedPl: null, memo: 'Starting virtual cash', createdAt: now,
+    };
+    try {
+      await ddb.transact([
+        { Put: { Item: { ...K.uniqFamUser(familyId, body.username), userId: id }, ConditionExpression: 'attribute_not_exists(PK)' } as any },
+        { Put: { Item: { ...K.uniqSubject(subject), userId: id }, ConditionExpression: 'attribute_not_exists(PK)' } as any },
+        { Put: { Item: child } as any },
+        { Put: { Item: account } as any },
+        { Put: { Item: deposit } as any },
+        { Put: { Item: { ...K.consent(req.user!.id, newId(ctx.now())), childUserId: id, version: CONSENT_VERSION, statement: CHILD_CONSENT, ipHash: hashIp(req.ip), createdAt: now } } as any },
+        { Put: { Item: auditItem({ ...who(req), target: id, targetName: body.displayName, action: 'child.create', details: { startingBalance: starting } }, ctx.now()) } as any },
+      ]);
+    } catch (err) {
       await auth.deleteIdentity(subject).catch(() => undefined);
+      if (cancelledIndexes(err).includes(0)) throw new AppError(409, 'USERNAME_TAKEN', 'That username is already used in your family.');
       throw err;
-    });
-    const full = (await db.query(
-      `SELECT u.*, f.family_code, cs.*, u.id AS id, u.created_at AS created_at FROM users u JOIN families f ON f.id = u.family_id
-       JOIN child_settings cs ON cs.user_id = u.id WHERE u.id = $1`, [child.id])).rows[0];
-    return reply.code(201).send({ child: toChildProfile(full) });
+    }
+    return reply.code(201).send({ child: toChildProfile(child) });
   });
 
   app.get('/api/family/children/:id', parent, async (req) => ({ child: toChildProfile(await ownChild(req)) }));
@@ -122,52 +130,59 @@ export function registerFamilyRoutes(app: FastifyInstance, ctx: AppContext) {
       leaderboardOptIn: z.boolean().optional(),
       tradingEnabled: z.boolean().optional(),
     }).parse(req.body);
-    await withTx(db, async (tx) => {
-      await tx.query('UPDATE users SET display_name = COALESCE($2, display_name), avatar = COALESCE($3, avatar), updated_at = now() WHERE id = $1',
-        [child.id, body.displayName ?? null, body.avatar ?? null]);
-      await tx.query(
-        `UPDATE child_settings SET
-           starting_balance = COALESCE($2, starting_balance),
-           max_order_value = CASE WHEN $3::boolean THEN $4::numeric ELSE max_order_value END,
-           daily_trade_limit = COALESCE($5, daily_trade_limit),
-           leaderboard_opt_in = COALESCE($6, leaderboard_opt_in),
-           trading_enabled = COALESCE($7, trading_enabled), updated_at = now()
-         WHERE user_id = $1`,
-        [child.id, body.startingBalance ?? null, body.maxOrderValue !== undefined, body.maxOrderValue ?? null,
-          body.dailyTradeLimit ?? null, body.leaderboardOptIn ?? null, body.tradingEnabled ?? null],
-      );
-      await audit(tx, { actor: req.user!.id, target: child.id, action: 'child.settings', details: body, ipHash: hashIp(req.ip) });
-    });
-    return { child: toChildProfile(await ownChild(req)) };
+    const next: UserRec = {
+      ...child,
+      displayName: body.displayName ?? child.displayName,
+      avatar: body.avatar ?? child.avatar,
+      startingBalance: body.startingBalance !== undefined ? new Decimal(body.startingBalance).toDecimalPlaces(2).toString() : child.startingBalance,
+      maxOrderValue: body.maxOrderValue !== undefined ? (body.maxOrderValue === null ? null : String(body.maxOrderValue)) : child.maxOrderValue,
+      dailyTradeLimit: body.dailyTradeLimit ?? child.dailyTradeLimit,
+      leaderboardOptIn: body.leaderboardOptIn ?? child.leaderboardOptIn,
+      tradingEnabled: body.tradingEnabled ?? child.tradingEnabled,
+      updatedAt: nowIso(),
+    };
+    // Global leaderboard membership is a sparse index entry, present only when opted in.
+    const { GSI2PK: _p, GSI2SK: _s, ...rest } = next as UserRec & { GSI2PK?: string; GSI2SK?: string };
+    const item = next.leaderboardOptIn ? { ...rest, GSI2PK: LEADERBOARD_OPT_IN, GSI2SK: child.id } : rest;
+    await ddb.transact([
+      { Put: { Item: item } as any },
+      { Put: { Item: auditItem({ ...who(req), target: child.id, targetName: next.displayName, action: 'child.settings', details: body }, ctx.now()) } as any },
+    ]);
+    return { child: toChildProfile(next) };
   });
 
   app.post('/api/family/children/:id/reset', parent, async (req) => {
     const child = await ownChild(req);
     const body = z.object({ startingBalance: z.number().positive().max(10_000_000).optional() }).parse(req.body ?? {});
-    const amount = new Decimal(body.startingBalance ?? child.starting_balance).toDecimalPlaces(2);
-    if (body.startingBalance) await db.query('UPDATE child_settings SET starting_balance = $2 WHERE user_id = $1', [child.id, amount.toString()]);
+    const amount = new Decimal(body.startingBalance ?? child.startingBalance ?? ctx.cfg.DEFAULT_STARTING_BALANCE).toDecimalPlaces(2);
+    if (body.startingBalance) await ddb.update(child.PK, 'META', 'SET startingBalance = :s', { ':s': amount.toString() });
     await engine.resetAccount(child.id, amount);
-    await audit(db, { actor: req.user!.id, target: child.id, action: 'child.reset', details: { startingBalance: amount.toString() }, ipHash: hashIp(req.ip) });
+    await audit(ddb, { ...who(req), target: child.id, targetName: child.displayName, action: 'child.reset', details: { startingBalance: amount.toString() } }, ctx.now());
     return { ok: true };
   });
 
   app.post('/api/family/children/:id/password', { ...parent, config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (req) => {
     const child = await ownChild(req);
     const { password } = z.object({ password: z.string().min(8).max(64) }).parse(req.body);
-    await auth.setPassword(child.auth_subject, password);
-    await audit(db, { actor: req.user!.id, target: child.id, action: 'child.password', ipHash: hashIp(req.ip) });
+    await auth.setPassword(child.authSubject, password);
+    await audit(ddb, { ...who(req), target: child.id, targetName: child.displayName, action: 'child.password' }, ctx.now());
     return { ok: true };
   });
 
   /** Permanently delete a child's profile and data (parental right to delete). */
   app.delete('/api/family/children/:id', parent, async (req) => {
     const child = await ownChild(req);
-    await withTx(db, async (tx) => {
-      await tx.query("SELECT set_config('app.allow_ledger_delete', 'on', true)");
-      await audit(tx, { actor: req.user!.id, target: null, action: 'child.delete', details: { username: child.username }, ipHash: hashIp(req.ip) });
-      await tx.query('DELETE FROM users WHERE id = $1', [child.id]);
-    });
-    await auth.deleteIdentity(child.auth_subject).catch(() => undefined);
+    const items = [
+      ...(await ddb.queryPrefix<{ PK: string; SK: string }>(`USER#${child.id}`, '')),
+      ...(await ddb.queryPrefix<{ PK: string; SK: string }>(`ACCT#${child.id}`, '')),
+    ];
+    await ddb.batchDelete([
+      ...items.map(({ PK, SK }) => ({ PK, SK })),
+      K.uniqSubject(child.authSubject),
+      K.uniqFamUser(child.familyId, child.username),
+    ]);
+    await audit(ddb, { ...who(req), target: null, action: 'child.delete', details: { username: child.username } }, ctx.now());
+    await auth.deleteIdentity(child.authSubject).catch(() => undefined);
     return { ok: true };
   });
 
@@ -178,32 +193,24 @@ export function registerFamilyRoutes(app: FastifyInstance, ctx: AppContext) {
 
   app.get('/api/family/children/:id/orders', parent, async (req) => {
     const child = await ownChild(req);
-    const rows = (await db.query(
-      'SELECT o.* FROM orders o JOIN accounts a ON a.id = o.account_id WHERE a.user_id = $1 ORDER BY o.created_at DESC LIMIT 200', [child.id])).rows;
+    const rows = await ddb.queryPrefix<OrderRec>(`ACCT#${child.id}`, 'ORD#', { forward: false, limit: 200 });
     return { orders: rows.map(toOrder) };
   });
 
   app.get('/api/family/children/:id/ledger', parent, async (req) => {
     const child = await ownChild(req);
-    const rows = (await db.query(
-      'SELECT l.* FROM ledger_entries l JOIN accounts a ON a.id = l.account_id WHERE a.user_id = $1 ORDER BY l.id DESC LIMIT 300', [child.id])).rows;
+    const rows = await ddb.queryPrefix<LedgerRec>(`ACCT#${child.id}`, 'LED#', { forward: false, limit: 300 });
     return { ledger: rows.map(ledgerRow) };
   });
 
   app.get('/api/family/children/:id/learning', parent, async (req) => {
     const child = await ownChild(req);
-    return {
-      lessons: await games.lessonProgress(child.id),
-      achievements: await games.list(child.id),
-      challenge: await games.today(child.id),
-    };
+    return { lessons: await games.lessonProgress(child.id), achievements: await games.list(child.id), challenge: await games.today(child.id) };
   });
 
   app.get('/api/family/audit', parent, async (req) => {
-    const rows = (await db.query(
-      `SELECT l.action, l.details, l.created_at, a.display_name AS actor, t.display_name AS target FROM audit_log l
-       LEFT JOIN users a ON a.id = l.actor_user_id LEFT JOIN users t ON t.id = l.target_user_id
-       WHERE a.family_id = $1 OR t.family_id = $1 ORDER BY l.id DESC LIMIT 100`, [req.user!.familyId])).rows;
-    return { entries: rows.map((r) => ({ action: r.action, details: r.details, actor: r.actor, target: r.target, createdAt: new Date(r.created_at).toISOString() })) };
+    const rows = await ddb.queryPrefix<{ action: string; details: unknown; actorName?: string; targetName?: string; createdAt: string }>(
+      `FAM#${req.user!.familyId}`, 'AUDIT#', { forward: false, limit: 100 });
+    return { entries: rows.map((r) => ({ action: r.action, details: r.details, actor: r.actorName ?? null, target: r.targetName ?? null, createdAt: r.createdAt })) };
   });
 }

@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 echo "==> Installing dependencies"
 pnpm install --frozen-lockfile
 
-echo "==> Type-checking and running API tests (needs Postgres; set TEST_DATABASE_URL or SKIP_TESTS=1)"
+echo "==> Type-checking and running API tests (needs DynamoDB Local on :8000, or SKIP_TESTS=1)"
 pnpm -r typecheck
 if [[ "${SKIP_TESTS:-0}" != "1" ]]; then pnpm test; fi
 

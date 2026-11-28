@@ -1,22 +1,17 @@
 # Architecture
 
-## AWS architecture diagram (serverless / Lambda — the deployed configuration)
+## AWS architecture diagram (serverless, no VPC — the deployed configuration)
 
 ```mermaid
 flowchart LR
   U[Parent & kid browsers]
-  subgraph Edge["Edge (cdn=true)"]
-    WAF[AWS WAF] --- CF[CloudFront HTTPS]
-  end
+  CF[CloudFront HTTPS]
   S3[(S3: static Next.js export)]
   APIGW[API Gateway HTTP API<br/>HTTPS, throttling]
-  subgraph VPC["VPC (2 AZs)"]
-    API[Lambda: api<br/>Fastify app]
-    JOBS[Lambda: jobs<br/>every 1 min]
-    NAT[NAT instance t4g.nano]
-    RDS[(RDS PostgreSQL 16)]
-  end
+  API[Lambda: api<br/>Fastify app]
+  JOBS[Lambda: jobs<br/>every 1 min]
   EB[EventBridge schedule]
+  DDB[(DynamoDB<br/>single table, on-demand, PITR)]
   COG[Cognito]
   SM[Secrets Manager]
   MD[(Market data provider<br/>Alpaca / Massive REST)]
@@ -25,13 +20,15 @@ flowchart LR
   CF -- "/*" --> S3
   CF -- "/api/* + origin secret" --> APIGW --> API
   EB --> JOBS
-  API & JOBS --> RDS
+  API & JOBS --> DDB
   API & JOBS --> SM
   API --> COG
-  API & JOBS -- via NAT --> MD
+  API & JOBS -- internet --> MD
 ```
 
-**Interim mode (`-c cdn=false`)**: new AWS accounts may be blocked from creating CloudFront distributions until AWS Support verifies them. In that mode the `api` Lambda also serves the static site, and the public URL is the API Gateway HTTPS endpoint (no WAF). Redeploy with the default `cdn=true` once CloudFront is enabled.
+No VPC, NAT, RDS or WAF: the Lambdas run in the AWS-managed network with direct internet access to the market data provider and reach DynamoDB, Cognito and Secrets Manager through IAM-authorised AWS APIs. Abuse protection is API Gateway throttling plus in-app rate limits. A WAF can be added in front of CloudFront later if needed.
+
+**Interim mode (`-c cdn=false`)**: new AWS accounts may be blocked from creating CloudFront distributions until AWS Support verifies them. In that mode the `api` Lambda also serves the static site, and the public URL is the API Gateway HTTPS endpoint. Redeploy with the default `cdn=true` once CloudFront is enabled.
 
 ### Live prices on Lambda
 
@@ -44,8 +41,8 @@ Lambda cannot hold the provider's streaming WebSocket, so the serverless deploym
 | Decision | Reason |
 |---|---|
 | Lambda + HTTP API | Requested; pay-per-request, no servers to manage. |
-| NAT **instance** instead of NAT gateway | Lambdas in the VPC need outbound internet for the market data provider; t4g.nano ≈ $3/mo vs ≈ $33/mo. |
-| PostgreSQL on RDS | ACID transactions and row locks keep virtual balances race-free; small pool (3) per Lambda container. |
+| No VPC | Nothing needs private networking: DynamoDB, Cognito and Secrets Manager are IAM-authorised AWS APIs, and Lambdas outside a VPC have internet access for market data. Saves the NAT cost and cold-start overhead. |
+| DynamoDB (single table) | Serverless, pay-per-request, no connections to manage from Lambda. Balances stay race-free through version-conditioned transactions (see [DATABASE.md](DATABASE.md)). |
 | Origin secret header | API Gateway's URL is public; the API rejects requests that didn't come through CloudFront (cdn mode). |
 | Cognito | Managed identities; children have no email/phone. |
 
@@ -53,7 +50,8 @@ Lambda cannot hold the provider's streaming WebSocket, so the serverless deploym
 
 ```
 apps/web          Next.js 15 + React 19 + Tailwind + TradingView Lightweight Charts (static export)
-apps/api          Fastify 5 (TypeScript) REST API + WebSocket gateway
+apps/api          Fastify 5 (TypeScript) REST API (Lambda) + optional WebSocket gateway (container mode)
+  src/db/         DynamoDB single-table model and client
   src/market/     Market data abstraction layer
     types.ts        MarketDataProvider interface (the only vendor-facing contract)
     alpaca.ts       Alpaca adapter (REST snapshots/bars/assets/calendar/logos + WebSocket)
@@ -79,13 +77,13 @@ e2e               Playwright end-to-end tests
 
 ### Trading engine
 
-- Every order runs in one Postgres transaction that first locks the child's `accounts` row, so concurrent requests are serialised per account (other accounts trade in parallel).
+- Every order is one DynamoDB transaction conditional on the child's account `version`, so concurrent requests for the same account are serialised (losers retry); other accounts trade in parallel.
 - **Idempotency:** each order carries a client-generated `clientOrderId` (unique per account). Retries or double-clicks return the original order.
 - **Market orders** execute only in the regular session, on a quote no older than `MAX_QUOTE_AGE_SECONDS`. Buys pay the ask (or last + half the assumed spread when no usable bid/ask), sells receive the bid (or last − half spread), then `EXEC_SLIPPAGE_BPS` is applied against the trader. The quote used is stored on the order (`quote_snapshot`) for audit.
 - **Limit orders** reserve cash (buy) or shares (sell) when placed, so they can't be spent twice. The matcher checks open orders every `MATCHER_INTERVAL_MS` during the regular session; a buy fills when the marketable price ≤ limit and never above the limit (sells: ≥ limit, never below). Day orders expire at the close; GTC after `GTC_MAX_DAYS`.
 - **Fractional shares** up to 6 decimals, and dollar-amount ("notional") market orders.
 - Rejections (insufficient cash/shares, market closed, stale quote, parental limits) are **committed** as `rejected` orders so the history is complete.
-- The append-only `ledger_entries` table (enforced by a trigger) records every cash/share movement with `cash_after` and realized P/L.
+- Append-only ledger items (`LED#…`, create-only) record every cash/share movement with `cashAfter` and realized P/L.
 
 ### Portfolio math (server-side)
 

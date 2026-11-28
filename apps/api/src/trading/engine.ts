@@ -1,7 +1,8 @@
 import Decimal from 'decimal.js';
 import { SYMBOL_RE, type Order, type OrderSide, type OrderType, type Quote, type TimeInForce } from '@stocksprout/shared';
 import type { Config } from '../config.js';
-import { withTx, type Db, type Tx } from '../db/pool.js';
+import { cancelledIndexes, isTxCancelled, newId, idPrefix, type Ddb, type TxItem } from '../db/dynamo.js';
+import { K, OPEN_ORDERS, type AccountRec, type LedgerRec, type OrderRec, type PositionRec, type UserRec } from '../db/model.js';
 import { AppError } from '../lib/errors.js';
 import type { AppEvents } from '../lib/events.js';
 import { etDate, etToUtc } from '../market/calendar.js';
@@ -31,34 +32,36 @@ export class OrderRejected extends AppError {
   }
 }
 
-type Row = Record<string, any>;
-
 class RejectSignal extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
   }
 }
 
-const num = (v: string | null | undefined) => (v === null || v === undefined ? null : Number(v));
+/** Optimistic-concurrency conflict on the account item: re-read and retry. */
+class Conflict extends Error {}
 
-export function toOrder(r: Row): Order {
+const num = (v: string | null | undefined) => (v === null || v === undefined ? null : Number(v));
+const D = (v: string | number | Decimal) => new Decimal(v);
+
+export function toOrder(r: OrderRec): Order {
   return {
     id: r.id,
-    clientOrderId: r.client_order_id,
+    clientOrderId: r.clientOrderId,
     symbol: r.symbol,
     side: r.side,
     type: r.type,
-    timeInForce: r.time_in_force,
+    timeInForce: r.timeInForce,
     quantity: num(r.quantity),
     notional: num(r.notional),
-    limitPrice: num(r.limit_price),
+    limitPrice: num(r.limitPrice),
     status: r.status,
-    rejectReason: r.reject_reason,
-    filledQuantity: Number(r.filled_qty),
-    filledAvgPrice: num(r.filled_avg_price),
-    filledAt: r.filled_at ? new Date(r.filled_at).toISOString() : null,
-    createdAt: new Date(r.created_at).toISOString(),
-    updatedAt: new Date(r.updated_at).toISOString(),
+    rejectReason: r.rejectReason,
+    filledQuantity: Number(r.filledQty),
+    filledAvgPrice: num(r.filledAvgPrice),
+    filledAt: r.filledAt,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt,
   };
 }
 
@@ -66,17 +69,49 @@ function quoteAudit(q: Quote, basis?: string) {
   return { price: q.price, bid: q.bid, ask: q.ask, lastTradeAt: q.lastTradeAt, quoteAt: q.quoteAt, feed: q.feed, delayed: q.delayed, basis };
 }
 
+/** Put the account back with version+1, only if nobody else changed it meanwhile. */
+function accountPut(acct: AccountRec): TxItem {
+  return {
+    Put: {
+      Item: { ...acct, version: acct.version + 1 },
+      ConditionExpression: '#v = :v',
+      ExpressionAttributeNames: { '#v': 'version' },
+      ExpressionAttributeValues: { ':v': acct.version },
+    } as any,
+  };
+}
+
+function putNew(item: object): TxItem {
+  return { Put: { Item: item, ConditionExpression: 'attribute_not_exists(PK)' } as any };
+}
+
+function putIfOpen(order: OrderRec): TxItem {
+  return {
+    Put: {
+      Item: order,
+      ConditionExpression: '#s = :open',
+      ExpressionAttributeNames: { '#s': 'status' },
+      ExpressionAttributeValues: { ':open': 'open' },
+    } as any,
+  };
+}
+
+function closed(order: OrderRec, patch: Partial<OrderRec>): OrderRec {
+  const { GSI1PK: _a, GSI1SK: _b, ...rest } = order;
+  return { ...rest, ...patch };
+}
+
 /**
- * The paper-trading engine. The database is the source of truth: every order is
- * validated and executed server-side inside a transaction that locks the
- * account row, so concurrent requests for the same account are serialised and
- * balances can never go negative.
+ * The paper-trading engine. DynamoDB is the source of truth. Every state change
+ * for a child's account is a single DynamoDB transaction that is conditional on
+ * the account item's `version`, so concurrent requests for the same account are
+ * serialised (losers re-read and retry) and balances can never go negative.
  */
 export class TradingEngine {
   readonly assumptions: ExecutionAssumptions;
 
   constructor(
-    private db: Db,
+    private ddb: Ddb,
     private market: MarketDataService,
     private cfg: Pick<Config, 'EXEC_SLIPPAGE_BPS' | 'EXEC_DEFAULT_SPREAD_BPS' | 'EXEC_MAX_SPREAD_PCT' | 'MAX_QUOTE_AGE_SECONDS' | 'GTC_MAX_DAYS'>,
     private events: AppEvents,
@@ -89,6 +124,22 @@ export class TradingEngine {
     };
   }
 
+  private iso(): string {
+    return new Date(this.now()).toISOString();
+  }
+
+  /** Retry an optimistic transaction on account-version conflicts. */
+  private async withRetry<T>(fn: () => Promise<T>): Promise<T> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await fn();
+      } catch (e) {
+        if (!(e instanceof Conflict) || attempt >= 25) throw e instanceof Conflict ? new AppError(409, 'BUSY', 'Your account is busy. Please try again.') : e;
+        await new Promise((r) => setTimeout(r, Math.random() * 15 * (attempt + 1)));
+      }
+    }
+  }
+
   // ---------------------------------------------------------------- place
 
   async placeOrder(userId: string, input: PlaceOrderInput): Promise<PlaceOrderResult> {
@@ -96,9 +147,9 @@ export class TradingEngine {
     if (!SYMBOL_RE.test(symbol)) throw new AppError(400, 'BAD_SYMBOL', 'That ticker symbol does not look right.');
     const tif: TimeInForce = input.type === 'market' ? 'day' : input.timeInForce ?? 'day';
 
-    const qty = input.quantity !== undefined && input.quantity !== null && input.quantity !== '' ? new Decimal(input.quantity) : null;
-    const notional = input.notional !== undefined && input.notional !== null && input.notional !== '' ? new Decimal(input.notional) : null;
-    const limit = input.limitPrice !== undefined && input.limitPrice !== null && input.limitPrice !== '' ? new Decimal(input.limitPrice) : null;
+    const qty = input.quantity !== undefined && input.quantity !== null && input.quantity !== '' ? D(input.quantity) : null;
+    const notional = input.notional !== undefined && input.notional !== null && input.notional !== '' ? D(input.notional) : null;
+    const limit = input.limitPrice !== undefined && input.limitPrice !== null && input.limitPrice !== '' ? D(input.limitPrice) : null;
 
     if ((qty === null) === (notional === null)) throw new AppError(400, 'BAD_ORDER', 'Choose either a number of shares or a dollar amount.');
     if (qty && (qty.lte(0) || qty.decimalPlaces() > 6)) throw new AppError(400, 'BAD_QTY', 'Shares must be more than 0 with at most 6 decimal places.');
@@ -109,19 +160,16 @@ export class TradingEngine {
       if (!qty) throw new AppError(400, 'BAD_ORDER', 'Limit orders use a number of shares.');
     }
 
-    const account = await this.accountFor(userId);
-
-    // Fast idempotency path: the same clientOrderId always returns the original order.
-    const existing = await this.db.query('SELECT * FROM orders WHERE account_id = $1 AND client_order_id = $2', [account.id, input.clientOrderId]);
-    if (existing.rows[0]) return { order: toOrder(existing.rows[0]), duplicate: true };
+    await this.accountFor(userId);
+    const dup = await this.findByClientId(userId, input.clientOrderId);
+    if (dup) return { order: toOrder(dup), duplicate: true };
 
     const asset = await this.market.getAsset(symbol).catch((e) => {
       if (e instanceof MarketDataUnavailableError) throw new AppError(503, 'MARKET_DATA_UNAVAILABLE', e.message);
       throw e;
     });
     if (!asset || !asset.tradable) throw new AppError(400, 'NOT_TRADABLE', `${symbol} is not a US stock we can trade.`);
-    const fractional = (qty && !qty.isInteger()) || notional !== null;
-    if (fractional && !asset.fractionable) {
+    if (((qty && !qty.isInteger()) || notional !== null) && !asset.fractionable) {
       throw new AppError(400, 'NOT_FRACTIONABLE', `${symbol} can only be traded in whole shares.`);
     }
 
@@ -135,125 +183,132 @@ export class TradingEngine {
       else throw e;
     }
 
-    return withTx(this.db, async (tx) => {
-      const acct = await this.lockAccount(tx, account.id);
-      const settings = await this.childSettings(tx, userId);
-
-      const inserted = await tx.query(
-        `INSERT INTO orders (account_id, epoch, client_order_id, symbol, side, type, time_in_force, quantity, notional, limit_price, status, created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'open',$11,$11)
-         ON CONFLICT (account_id, client_order_id) DO NOTHING RETURNING *`,
-        [acct.id, acct.epoch, input.clientOrderId, symbol, input.side, input.type, tif, qty?.toString() ?? null, notional?.toString() ?? null, limit?.toString() ?? null, new Date(this.now())],
-      );
-      if (!inserted.rows[0]) {
-        const dup = await tx.query('SELECT * FROM orders WHERE account_id = $1 AND client_order_id = $2', [acct.id, input.clientOrderId]);
-        return { order: toOrder(dup.rows[0]), duplicate: true };
-      }
-      const order = inserted.rows[0] as Row;
-
-      const reject = async (code: string, message: string): Promise<never> => {
-        throw new RejectSignal(code, message);
+    const orderId = newId(this.now());
+    const res = await this.withRetry(async (): Promise<PlaceOrderResult & { rejected?: string }> => {
+      const acct = await this.accountFor(userId);
+      const user = await this.ddb.get<UserRec>(K.user(userId).PK, 'META');
+      const now = this.iso();
+      const order: OrderRec = {
+        ...K.order(userId, orderId), id: orderId, userId, epoch: acct.epoch, clientOrderId: input.clientOrderId, symbol,
+        side: input.side, type: input.type, timeInForce: tif, quantity: qty?.toString() ?? null, notional: notional?.toString() ?? null,
+        limitPrice: limit?.toString() ?? null, status: 'open', rejectReason: null, reservedAmount: '0', filledQty: '0',
+        filledAvgPrice: null, filledAt: null, expiresAt: null, quoteSnapshot: quote ? quoteAudit(quote) : null, createdAt: now, updatedAt: now,
       };
-      try {
-
-      if (settings && !settings.trading_enabled) await reject('TRADING_PAUSED', 'A parent has paused trading on this account.');
-      if (settings) {
-        const startOfDay = etToUtc(etDate(new Date(this.now())), 0);
-        const count = await tx.query(
-          `SELECT count(*)::int AS n FROM orders WHERE account_id = $1 AND created_at >= $2 AND status <> 'rejected' AND id <> $3`,
-          [acct.id, startOfDay, order.id],
-        );
-        if (count.rows[0].n >= settings.daily_trade_limit) {
-          await reject('DAILY_LIMIT', `You have reached today's limit of ${settings.daily_trade_limit} orders. Great investors are patient — try again tomorrow!`);
-        }
-      }
-      if (!quote) await reject('NO_QUOTE', quoteError ?? `No market price is available for ${symbol} right now.`);
-      const q = quote!;
-      const maxOrder = settings?.max_order_value ? new Decimal(settings.max_order_value) : null;
-      const cash = new Decimal(acct.cash);
-      const buyingPower = cash.minus(acct.reserved_cash);
-
-      if (input.type === 'market') {
-        if (status.session !== 'open') {
-          await reject('MARKET_CLOSED',
-            `The stock market is ${status.label.toLowerCase()} right now. Market orders run during regular hours (9:30 AM – 4:00 PM Eastern). You can place a limit order instead and it will wait for the market to open.`);
-        }
-        const age = this.market.quoteAgeSeconds(q);
-        if (age > this.cfg.MAX_QUOTE_AGE_SECONDS) {
-          await reject('QUOTE_STALE', `The latest price for ${symbol} is too old to trade on. Please try again in a moment.`);
-        }
-        const ex = executionPrice(input.side, q, this.assumptions);
-        const fillQty = qty ?? shares(notional!.div(ex.price));
-        if (fillQty.lte(0)) await reject('BAD_QTY', 'That amount is too small to buy any shares.');
-        const gross = cents(fillQty.mul(ex.price));
-        if (maxOrder && gross.gt(maxOrder)) {
-          await reject('MAX_ORDER_VALUE', `Orders are limited to ${fmtUsd(maxOrder)} each by a parent.`);
-        }
-        if (input.side === 'buy' && gross.gt(buyingPower)) {
-          await reject('INSUFFICIENT_CASH', `Not enough virtual cash. This order costs about ${fmtUsd(gross)} but you have ${fmtUsd(buyingPower)} available.`);
-        }
-        if (input.side === 'sell') {
-          const pos = await this.lockPosition(tx, acct.id, symbol);
-          const available = pos ? new Decimal(pos.quantity).minus(pos.reserved_qty) : new Decimal(0);
-          if (fillQty.gt(available)) {
-            await reject('INSUFFICIENT_SHARES', available.gt(0)
-              ? `You can sell up to ${available.toString()} shares of ${symbol}.`
-              : `You do not own any shares of ${symbol} to sell.`);
+      const coid = { ...K.coid(userId, input.clientOrderId), orderId };
+      const commit = async (items: TxItem[], coidIndex: number, finalOrder: OrderRec, rejected?: string) => {
+        try {
+          await this.ddb.transact(items);
+        } catch (e) {
+          const failed = cancelledIndexes(e);
+          if (failed.includes(coidIndex)) {
+            const existing = await this.findByClientId(userId, input.clientOrderId);
+            if (existing) return { order: toOrder(existing), duplicate: true };
           }
+          if (failed.includes(0) || (isTxCancelled(e) && !failed.length)) throw new Conflict();
+          throw e;
         }
-        const filled = await this.applyFill(tx, acct, order, fillQty, ex.price, quoteAudit(q, ex.basis));
-        return { order: filled, duplicate: false };
-      }
+        return { order: toOrder(finalOrder), duplicate: false, rejected };
+      };
 
-      // ---- limit order: validate, reserve, leave open
-      const ref = new Decimal(q.price!);
-      if (limit!.lt(ref.mul(0.5)) || limit!.gt(ref.mul(1.5))) {
-        await reject('LIMIT_FAR', `Your limit price is very far from today's price of ${fmtUsd(ref)}. Double-check it!`);
-      }
-      let reserved: Decimal;
-      if (input.side === 'buy') {
-        reserved = cents(qty!.mul(limit!));
-        if (maxOrder && reserved.gt(maxOrder)) await reject('MAX_ORDER_VALUE', `Orders are limited to ${fmtUsd(maxOrder)} each by a parent.`);
-        if (reserved.gt(buyingPower)) {
-          await reject('INSUFFICIENT_CASH', `Not enough virtual cash. This order needs ${fmtUsd(reserved)} but you have ${fmtUsd(buyingPower)} available.`);
+      try {
+        if (user && user.role === 'child' && user.tradingEnabled === false) throw new RejectSignal('TRADING_PAUSED', 'A parent has paused trading on this account.');
+        const limitPerDay = user?.dailyTradeLimit ?? 25;
+        const todays = await this.ddb.query<OrderRec>({
+          KeyConditionExpression: 'PK = :pk AND SK BETWEEN :a AND :b',
+          FilterExpression: '#s <> :rej',
+          ExpressionAttributeNames: { '#s': 'status' },
+          ExpressionAttributeValues: { ':pk': `ACCT#${userId}`, ':a': `ORD#${idPrefix(etToUtc(etDate(new Date(this.now())), 0).getTime())}`, ':b': 'ORD#~', ':rej': 'rejected' },
+        });
+        if (todays.length >= limitPerDay) {
+          throw new RejectSignal('DAILY_LIMIT', `You have reached today's limit of ${limitPerDay} orders. Great investors are patient — try again tomorrow!`);
         }
-        await tx.query('UPDATE accounts SET reserved_cash = reserved_cash + $2, updated_at = now() WHERE id = $1', [acct.id, reserved.toString()]);
-      } else {
-        const pos = await this.lockPosition(tx, acct.id, symbol);
-        const available = pos ? new Decimal(pos.quantity).minus(pos.reserved_qty) : new Decimal(0);
-        if (qty!.gt(available)) {
-          await reject('INSUFFICIENT_SHARES', available.gt(0)
-            ? `You can sell up to ${available.toString()} shares of ${symbol}.`
-            : `You do not own any shares of ${symbol} to sell.`);
+        if (!quote) throw new RejectSignal('NO_QUOTE', quoteError ?? `No market price is available for ${symbol} right now.`);
+        const q = quote;
+        const maxOrder = user?.maxOrderValue ? D(user.maxOrderValue) : null;
+        const buyingPower = D(acct.cash).minus(acct.reservedCash);
+        const pos = await this.ddb.get<PositionRec>(K.position(userId, symbol).PK, K.position(userId, symbol).SK);
+        const available = pos ? D(pos.quantity).minus(pos.reservedQty) : D(0);
+        const noShares = (avail: Decimal) => avail.gt(0) ? `You can sell up to ${avail.toString()} shares of ${symbol}.` : `You do not own any shares of ${symbol} to sell.`;
+
+        if (input.type === 'market') {
+          if (status.session !== 'open') {
+            throw new RejectSignal('MARKET_CLOSED',
+              `The stock market is ${status.label.toLowerCase()} right now. Market orders run during regular hours (9:30 AM – 4:00 PM Eastern). You can place a limit order instead and it will wait for the market to open.`);
+          }
+          if (this.market.quoteAgeSeconds(q) > this.cfg.MAX_QUOTE_AGE_SECONDS) {
+            throw new RejectSignal('QUOTE_STALE', `The latest price for ${symbol} is too old to trade on. Please try again in a moment.`);
+          }
+          const ex = executionPrice(input.side, q, this.assumptions);
+          const fillQty = qty ?? shares(notional!.div(ex.price));
+          if (fillQty.lte(0)) throw new RejectSignal('BAD_QTY', 'That amount is too small to buy any shares.');
+          const gross = cents(fillQty.mul(ex.price));
+          if (maxOrder && gross.gt(maxOrder)) throw new RejectSignal('MAX_ORDER_VALUE', `Orders are limited to ${fmtUsd(maxOrder)} each by a parent.`);
+          if (input.side === 'buy' && gross.gt(buyingPower)) {
+            throw new RejectSignal('INSUFFICIENT_CASH', `Not enough virtual cash. This order costs about ${fmtUsd(gross)} but you have ${fmtUsd(buyingPower)} available.`);
+          }
+          if (input.side === 'sell' && fillQty.gt(available)) throw new RejectSignal('INSUFFICIENT_SHARES', noShares(available));
+          order.quoteSnapshot = quoteAudit(q, ex.basis);
+          const plan = this.planFill(acct, pos, order, fillQty, ex.price);
+          // [0] account, [1] coid, [2] order, then position + ledger
+          return commit([accountPut(plan.account), putNew(coid), putNew(plan.order), ...plan.items], 1, plan.order);
         }
-        reserved = qty!;
-        await tx.query('UPDATE positions SET reserved_qty = reserved_qty + $3, updated_at = now() WHERE account_id = $1 AND symbol = $2', [acct.id, symbol, qty!.toString()]);
-      }
-      const r = await tx.query(
-        `UPDATE orders SET reserved_amount = $2, expires_at = $3, quote_snapshot = $4, updated_at = now() WHERE id = $1 RETURNING *`,
-        [order.id, reserved.toString(), this.expiryFor(tif), JSON.stringify(quoteAudit(q))],
-      );
-      return { order: toOrder(r.rows[0]), duplicate: false };
+
+        // ---- limit order: validate, reserve, leave open
+        const ref = D(q.price!);
+        if (limit!.lt(ref.mul(0.5)) || limit!.gt(ref.mul(1.5))) {
+          throw new RejectSignal('LIMIT_FAR', `Your limit price is very far from today's price of ${fmtUsd(ref)}. Double-check it!`);
+        }
+        const items: TxItem[] = [];
+        const nextAcct = { ...acct };
+        if (input.side === 'buy') {
+          const reserve = cents(qty!.mul(limit!));
+          if (maxOrder && reserve.gt(maxOrder)) throw new RejectSignal('MAX_ORDER_VALUE', `Orders are limited to ${fmtUsd(maxOrder)} each by a parent.`);
+          if (reserve.gt(buyingPower)) {
+            throw new RejectSignal('INSUFFICIENT_CASH', `Not enough virtual cash. This order needs ${fmtUsd(reserve)} but you have ${fmtUsd(buyingPower)} available.`);
+          }
+          nextAcct.reservedCash = D(acct.reservedCash).plus(reserve).toString();
+          order.reservedAmount = reserve.toString();
+        } else {
+          if (qty!.gt(available)) throw new RejectSignal('INSUFFICIENT_SHARES', noShares(available));
+          items.push({ Put: { Item: { ...pos!, reservedQty: D(pos!.reservedQty).plus(qty!).toString() } } as any });
+          order.reservedAmount = qty!.toString();
+        }
+        order.expiresAt = this.expiryFor(tif).toISOString();
+        order.GSI1PK = OPEN_ORDERS;
+        order.GSI1SK = orderId;
+        return commit([accountPut(nextAcct), putNew(coid), putNew(order), ...items], 1, order);
       } catch (e) {
         if (!(e instanceof RejectSignal)) throw e;
-        // Rejections are committed so every attempt is in the audit trail.
-        const r = await tx.query(
-          `UPDATE orders SET status = 'rejected', reject_reason = $2, quote_snapshot = $3, updated_at = now() WHERE id = $1 RETURNING *`,
-          [order.id, e.message, quote ? JSON.stringify(quoteAudit(quote)) : null],
-        );
-        return { order: toOrder(r.rows[0]), duplicate: false, rejected: { code: e.code } };
-      }
-    }).then(async (res: PlaceOrderResult & { rejected?: { code: string } }) => {
-      if (res.rejected) throw new OrderRejected(res.rejected.code, res.order.rejectReason ?? 'Order rejected', res.order);
-      if (!res.duplicate) {
-        if (res.order.status === 'filled') this.notifyFilled(userId, res.order);
-        else if (res.order.type === 'limit' && res.order.status === 'open') {
-          this.events.emit('order', { userId, order: res.order });
-          if (this.market.calendar.isRegularSessionOpen(new Date(this.now()))) await this.tryFillLimit(res.order.id).catch(() => undefined);
+        // Rejections are stored too, so every attempt is in the audit trail.
+        const rejected: OrderRec = { ...order, status: 'rejected', rejectReason: e.message };
+        try {
+          await this.ddb.transact([putNew(coid), putNew(rejected)]);
+        } catch (err) {
+          if (cancelledIndexes(err).includes(0)) {
+            const existing = await this.findByClientId(userId, input.clientOrderId);
+            if (existing) return { order: toOrder(existing), duplicate: true };
+          }
+          throw err;
         }
+        return { order: toOrder(rejected), duplicate: false, rejected: e.code };
       }
-      return res;
     });
+
+    if (res.rejected) throw new OrderRejected(res.rejected, res.order.rejectReason ?? 'Order rejected', res.order);
+    if (!res.duplicate) {
+      if (res.order.status === 'filled') this.notifyFilled(userId, res.order);
+      else if (res.order.type === 'limit' && res.order.status === 'open') {
+        this.events.emit('order', { userId, order: res.order });
+        if (this.market.calendar.isRegularSessionOpen(new Date(this.now()))) await this.tryFillLimit(userId, res.order.id).catch(() => undefined);
+      }
+    }
+    return { order: res.order, duplicate: res.duplicate };
+  }
+
+  private async findByClientId(userId: string, clientOrderId: string): Promise<OrderRec | null> {
+    const c = await this.ddb.get<{ orderId: string }>(K.coid(userId, clientOrderId).PK, K.coid(userId, clientOrderId).SK);
+    if (!c) return null;
+    return this.ddb.get<OrderRec>(K.order(userId, c.orderId).PK, K.order(userId, c.orderId).SK);
   }
 
   private notifyFilled(userId: string, order: Order) {
@@ -273,94 +328,102 @@ export class TradingEngine {
 
   // ---------------------------------------------------------------- fill
 
-  private async applyFill(tx: Tx, acct: Row, order: Row, qty: Decimal, price: Decimal, quoteSnap: unknown): Promise<Order> {
+  /** Pure computation of a fill: new account, position change, ledger entry and filled order. */
+  private planFill(acct: AccountRec, pos: PositionRec | null, order: OrderRec, qty: Decimal, price: Decimal) {
+    const now = this.iso();
     const gross = cents(qty.mul(price));
+    const account: AccountRec = { ...acct, filledCount: (acct.filledCount ?? 0) + 1, limitFilledCount: (acct.limitFilledCount ?? 0) + (order.type === 'limit' ? 1 : 0) };
+    const items: TxItem[] = [];
     let cashDelta: Decimal;
     let realized: Decimal | null = null;
-    const releaseCash = order.type === 'limit' && order.side === 'buy' ? new Decimal(order.reserved_amount) : new Decimal(0);
 
     if (order.side === 'buy') {
       cashDelta = gross.neg();
-      await tx.query(
-        `INSERT INTO positions (account_id, symbol, quantity, cost_basis, opened_at) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (account_id, symbol) DO UPDATE
-           SET quantity = positions.quantity + EXCLUDED.quantity, cost_basis = positions.cost_basis + EXCLUDED.cost_basis, updated_at = now()`,
-        [acct.id, order.symbol, qty.toString(), gross.toString(), new Date(this.now())],
-      );
+      if (order.type === 'limit') account.reservedCash = D(acct.reservedCash).minus(order.reservedAmount).toString();
+      account.buyCount = (acct.buyCount ?? 0) + 1;
+      const next: PositionRec = pos
+        ? { ...pos, quantity: D(pos.quantity).plus(qty).toString(), costBasis: D(pos.costBasis).plus(gross).toString() }
+        : { ...K.position(acct.userId, order.symbol), symbol: order.symbol, quantity: qty.toString(), reservedQty: '0', costBasis: gross.toString(), openedAt: now };
+      items.push({ Put: { Item: next } as any });
     } else {
-      const pos = await this.lockPosition(tx, acct.id, order.symbol);
       if (!pos) throw new AppError(409, 'POSITION_GONE', 'Position no longer exists.');
-      const held = new Decimal(pos.quantity);
-      const basis = new Decimal(pos.cost_basis);
+      const held = D(pos.quantity);
+      const basis = D(pos.costBasis);
       const costPortion = qty.eq(held) ? basis : basis.mul(qty).div(held).toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
       realized = gross.minus(costPortion);
       cashDelta = gross;
-      const releaseQty = order.type === 'limit' ? qty : new Decimal(0);
-      if (qty.eq(held)) {
-        await tx.query('DELETE FROM positions WHERE account_id = $1 AND symbol = $2', [acct.id, order.symbol]);
-      } else {
-        await tx.query(
-          `UPDATE positions SET quantity = quantity - $3, cost_basis = cost_basis - $4, reserved_qty = reserved_qty - $5, updated_at = now()
-           WHERE account_id = $1 AND symbol = $2`,
-          [acct.id, order.symbol, qty.toString(), costPortion.toString(), releaseQty.toString()],
-        );
+      account.realizedPl = D(acct.realizedPl ?? 0).plus(realized).toString();
+      if (qty.eq(held)) items.push({ Delete: { Key: K.position(acct.userId, order.symbol) } as any });
+      else {
+        items.push({ Put: { Item: {
+          ...pos, quantity: held.minus(qty).toString(), costBasis: basis.minus(costPortion).toString(),
+          reservedQty: D(pos.reservedQty).minus(order.type === 'limit' ? qty : 0).toString(),
+        } } as any });
       }
     }
-
-    const upd = await tx.query(
-      `UPDATE accounts SET cash = cash + $2, reserved_cash = reserved_cash - $3, updated_at = now() WHERE id = $1 RETURNING cash`,
-      [acct.id, cashDelta.toString(), releaseCash.toString()],
-    );
-    await tx.query(
-      `INSERT INTO ledger_entries (account_id, epoch, order_id, kind, symbol, quantity, price, amount, cash_after, realized_pl, created_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-      [acct.id, acct.epoch, order.id, order.side, order.symbol, qty.toString(), price.toString(), cashDelta.toString(), upd.rows[0].cash, realized?.toString() ?? null, new Date(this.now())],
-    );
-    const r = await tx.query(
-      `UPDATE orders SET status = 'filled', filled_qty = $2, filled_avg_price = $3, filled_at = $5, reserved_amount = 0,
-         quote_snapshot = $4, updated_at = $5 WHERE id = $1 RETURNING *`,
-      [order.id, qty.toString(), price.toString(), JSON.stringify(quoteSnap), new Date(this.now())],
-    );
-    return toOrder(r.rows[0]);
+    account.cash = D(acct.cash).plus(cashDelta).toString();
+    if (D(account.cash).lt(0) || D(account.reservedCash).lt(0) || D(account.reservedCash).gt(account.cash)) {
+      throw new AppError(409, 'INVARIANT', 'Balance check failed.');
+    }
+    const ledgerId = newId(this.now());
+    const ledger: LedgerRec = {
+      ...K.ledger(acct.userId, ledgerId), id: ledgerId, epoch: acct.epoch, orderId: order.id, kind: order.side, symbol: order.symbol,
+      quantity: qty.toString(), price: price.toString(), amount: cashDelta.toString(), cashAfter: account.cash,
+      realizedPl: realized?.toString() ?? null, memo: null, createdAt: now,
+    };
+    items.push(putNew(ledger));
+    const filled = closed(order, { status: 'filled', filledQty: qty.toString(), filledAvgPrice: price.toString(), filledAt: now, reservedAmount: '0', updatedAt: now });
+    return { account, items, order: filled };
   }
 
   /** Attempt to fill one open limit order against the latest quote. */
-  async tryFillLimit(orderId: string, quote?: Quote): Promise<Order | null> {
-    const head = await this.db.query('SELECT o.symbol, o.status, a.user_id FROM orders o JOIN accounts a ON a.id = o.account_id WHERE o.id = $1', [orderId]);
-    const h = head.rows[0];
-    if (!h || h.status !== 'open') return null;
+  async tryFillLimit(userId: string, orderId: string, quote?: Quote): Promise<Order | null> {
     if (!this.market.calendar.isRegularSessionOpen(new Date(this.now()))) return null;
-    const q = quote ?? (await this.market.getQuote(h.symbol, 3_000).catch(() => null));
+    const head = await this.ddb.get<OrderRec>(K.order(userId, orderId).PK, K.order(userId, orderId).SK);
+    if (!head || head.status !== 'open') return null;
+    const q = quote ?? (await this.market.getQuote(head.symbol, 3_000).catch(() => null));
     if (!q || q.price === null || this.market.quoteAgeSeconds(q) > this.cfg.MAX_QUOTE_AGE_SECONDS) return null;
 
-    const filled = await withTx(this.db, async (tx) => {
-      const acct = (await tx.query(
-        'SELECT a.* FROM accounts a JOIN orders o ON o.account_id = a.id WHERE o.id = $1 FOR UPDATE OF a', [orderId],
-      )).rows[0];
-      const order = (await tx.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [orderId])).rows[0];
-      if (!acct || !order || order.status !== 'open' || order.epoch !== acct.epoch) return null;
-      const price = limitFill(order.side, new Decimal(order.limit_price), q, this.assumptions);
+    const filled = await this.withRetry(async () => {
+      const acct = await this.accountFor(userId);
+      const order = await this.ddb.get<OrderRec>(K.order(userId, orderId).PK, K.order(userId, orderId).SK);
+      if (!order || order.status !== 'open' || order.epoch !== acct.epoch) return null;
+      const price = limitFill(order.side, D(order.limitPrice!), q, this.assumptions);
       if (!price) return null;
-      return this.applyFill(tx, acct, order, new Decimal(order.quantity), price, { ...quoteAudit(q), limit: true });
+      const pos = await this.ddb.get<PositionRec>(K.position(userId, order.symbol).PK, K.position(userId, order.symbol).SK);
+      const plan = this.planFill(acct, pos, { ...order, quoteSnapshot: { ...quoteAudit(q), limit: true } }, D(order.quantity!), price);
+      try {
+        await this.ddb.transact([accountPut(plan.account), putIfOpen(plan.order), ...plan.items]);
+      } catch (e) {
+        const failed = cancelledIndexes(e);
+        if (failed.includes(1)) return null; // closed by someone else
+        if (failed.includes(0) || isTxCancelled(e)) throw new Conflict();
+        throw e;
+      }
+      return toOrder(plan.order);
     });
-    if (filled) this.notifyFilled(h.user_id, filled);
+    if (filled) this.notifyFilled(userId, filled);
     return filled;
+  }
+
+  private async openOrders(): Promise<OrderRec[]> {
+    return this.ddb.query<OrderRec>({ IndexName: 'GSI1', KeyConditionExpression: 'GSI1PK = :p', ExpressionAttributeValues: { ':p': OPEN_ORDERS } }, 5000);
   }
 
   /** Matcher tick: expire old orders, then check every open limit order against live quotes. */
   async matchOpenOrders(): Promise<number> {
     await this.expireOrders();
-    const open = await this.db.query(`SELECT id, symbol FROM orders WHERE status = 'open' ORDER BY created_at LIMIT 2000`);
-    const symbols = [...new Set(open.rows.map((r) => r.symbol as string))];
+    const open = await this.openOrders();
+    const symbols = [...new Set(open.map((r) => r.symbol))];
     this.market.setPinned(symbols);
-    if (!open.rows.length || !this.market.calendar.isRegularSessionOpen(new Date(this.now())) || !this.market.feed.verified) return 0;
+    if (!open.length || !this.market.calendar.isRegularSessionOpen(new Date(this.now())) || !this.market.feed.verified) return 0;
     const quotes = await this.market.getQuotes(symbols, 3_000);
     let fills = 0;
-    for (const r of open.rows) {
+    for (const r of open) {
       const q = quotes.get(r.symbol);
       if (!q) continue;
       try {
-        if (await this.tryFillLimit(r.id, q)) fills++;
+        if (await this.tryFillLimit(r.userId, r.id, q)) fills++;
       } catch {
         /* keep matching other orders */
       }
@@ -369,83 +432,89 @@ export class TradingEngine {
   }
 
   async expireOrders(): Promise<number> {
-    const due = await this.db.query(`SELECT id FROM orders WHERE status = 'open' AND expires_at <= $1`, [new Date(this.now())]);
-    for (const r of due.rows) await this.closeOrder(r.id, 'expired', 'The order expired before the price was reached.');
-    return due.rows.length;
+    const nowIso = this.iso();
+    const due = (await this.openOrders()).filter((o) => o.expiresAt && o.expiresAt <= nowIso);
+    for (const o of due) await this.closeOrder(o.userId, o.id, 'expired', 'The order expired before the price was reached.');
+    return due.length;
   }
 
   // ---------------------------------------------------------------- cancel / reset
 
   async cancelOrder(userId: string, orderId: string): Promise<Order> {
-    const own = await this.db.query('SELECT o.id FROM orders o JOIN accounts a ON a.id = o.account_id WHERE o.id = $1 AND a.user_id = $2', [orderId, userId]);
-    if (!own.rows[0]) throw new AppError(404, 'NOT_FOUND', 'Order not found.');
-    const res = await this.closeOrder(orderId, 'cancelled', null);
+    const o = await this.ddb.get<OrderRec>(K.order(userId, orderId).PK, K.order(userId, orderId).SK);
+    if (!o) throw new AppError(404, 'NOT_FOUND', 'Order not found.');
+    const res = await this.closeOrder(userId, orderId, 'cancelled', null);
     if (!res) throw new AppError(409, 'NOT_OPEN', 'Only open orders can be cancelled.');
     this.events.emit('order', { userId, order: res });
     return res;
   }
 
   /** Close an open order and release its reservation. */
-  private async closeOrder(orderId: string, status: 'cancelled' | 'expired', reason: string | null, txIn?: Tx): Promise<Order | null> {
-    const run = async (tx: Tx) => {
-      const acct = (await tx.query('SELECT a.* FROM accounts a JOIN orders o ON o.account_id = a.id WHERE o.id = $1 FOR UPDATE OF a', [orderId])).rows[0];
-      const order = (await tx.query('SELECT * FROM orders WHERE id = $1 FOR UPDATE', [orderId])).rows[0];
+  private async closeOrder(userId: string, orderId: string, status: 'cancelled' | 'expired', reason: string | null): Promise<Order | null> {
+    return this.withRetry(async () => {
+      const acct = await this.accountFor(userId);
+      const order = await this.ddb.get<OrderRec>(K.order(userId, orderId).PK, K.order(userId, orderId).SK);
       if (!order || order.status !== 'open') return null;
+      const next = { ...acct };
+      const items: TxItem[] = [];
       if (order.epoch === acct.epoch) {
-        if (order.side === 'buy') {
-          await tx.query('UPDATE accounts SET reserved_cash = reserved_cash - $2, updated_at = now() WHERE id = $1', [acct.id, order.reserved_amount]);
-        } else {
-          await tx.query('UPDATE positions SET reserved_qty = reserved_qty - $3, updated_at = now() WHERE account_id = $1 AND symbol = $2',
-            [acct.id, order.symbol, order.reserved_amount]);
+        if (order.side === 'buy') next.reservedCash = Decimal.max(0, D(acct.reservedCash).minus(order.reservedAmount)).toString();
+        else {
+          const pos = await this.ddb.get<PositionRec>(K.position(userId, order.symbol).PK, K.position(userId, order.symbol).SK);
+          if (pos) items.push({ Put: { Item: { ...pos, reservedQty: Decimal.max(0, D(pos.reservedQty).minus(order.reservedAmount)).toString() } } as any });
         }
       }
-      const r = await tx.query(`UPDATE orders SET status = $2, reject_reason = $3, reserved_amount = 0, updated_at = now() WHERE id = $1 RETURNING *`,
-        [orderId, status, reason]);
-      return toOrder(r.rows[0]);
-    };
-    return txIn ? run(txIn) : withTx(this.db, run);
+      const done = closed(order, { status, rejectReason: reason, reservedAmount: '0', updatedAt: this.iso() });
+      try {
+        await this.ddb.transact([accountPut(next), putIfOpen(done), ...items]);
+      } catch (e) {
+        const failed = cancelledIndexes(e);
+        if (failed.includes(1)) return null;
+        if (failed.includes(0) || isTxCancelled(e)) throw new Conflict();
+        throw e;
+      }
+      return toOrder(done);
+    });
   }
 
   /** Parent action: restore the child's starting balance and clear holdings. */
   async resetAccount(childUserId: string, startingBalance: Decimal): Promise<void> {
-    const account = await this.accountFor(childUserId);
-    await withTx(this.db, async (tx) => {
-      const acct = await this.lockAccount(tx, account.id);
-      await tx.query(`UPDATE orders SET status = 'cancelled', reject_reason = 'Account was reset by a parent.', reserved_amount = 0, updated_at = now()
-                      WHERE account_id = $1 AND status = 'open'`, [acct.id]);
-      const pos = await tx.query('SELECT symbol, quantity FROM positions WHERE account_id = $1', [acct.id]);
-      await tx.query('DELETE FROM positions WHERE account_id = $1', [acct.id]);
+    await this.withRetry(async () => {
+      const acct = await this.accountFor(childUserId);
+      const open = await this.ddb.queryPrefix<OrderRec>(`ACCT#${childUserId}`, 'ORD#', {
+        filter: '#s = :open', names: { '#s': 'status' }, values: { ':open': 'open' },
+      });
+      const positions = await this.ddb.queryPrefix<PositionRec>(`ACCT#${childUserId}`, 'POS#');
+      if (open.length + positions.length > 95) throw new AppError(400, 'TOO_LARGE', 'Too many holdings to reset at once.');
+      const now = this.iso();
       const newEpoch = acct.epoch + 1;
-      await tx.query(
-        `UPDATE accounts SET cash = $2, reserved_cash = 0, starting_balance = $2, epoch = $3, epoch_started_at = $4, updated_at = now() WHERE id = $1`,
-        [acct.id, startingBalance.toString(), newEpoch, new Date(this.now())],
-      );
-      await tx.query(
-        `INSERT INTO ledger_entries (account_id, epoch, kind, amount, cash_after, memo, created_at) VALUES ($1, $2, 'reset', $3, $4, $6, $5)`,
-        [acct.id, newEpoch, startingBalance.minus(acct.cash).toString(), startingBalance.toString(), new Date(this.now()),
-          `Reset by parent. Cleared ${pos.rows.length} holding(s): ${pos.rows.map((p) => `${p.symbol} x${Number(p.quantity)}`).join(', ') || 'none'}`],
-      );
+      const ledgerId = newId(this.now());
+      const next: AccountRec = { ...acct, cash: startingBalance.toString(), reservedCash: '0', startingBalance: startingBalance.toString(), realizedPl: '0', epoch: newEpoch, epochStartedAt: now };
+      const items: TxItem[] = [
+        accountPut(next),
+        ...open.map((o) => ({ Put: { Item: closed(o, { status: 'cancelled', rejectReason: 'Account was reset by a parent.', reservedAmount: '0', updatedAt: now }) } as any })),
+        ...positions.map((p) => ({ Delete: { Key: { PK: p.PK, SK: p.SK } } as any })),
+        putNew({
+          ...K.ledger(childUserId, ledgerId), id: ledgerId, epoch: newEpoch, orderId: null, kind: 'reset', symbol: null, quantity: null, price: null,
+          amount: startingBalance.minus(acct.cash).toString(), cashAfter: startingBalance.toString(), realizedPl: null, createdAt: now,
+          memo: `Reset by parent. Cleared ${positions.length} holding(s): ${positions.map((p) => `${p.symbol} x${Number(p.quantity)}`).join(', ') || 'none'}`,
+        } satisfies LedgerRec),
+      ];
+      try {
+        await this.ddb.transact(items);
+      } catch (e) {
+        if (isTxCancelled(e)) throw new Conflict();
+        throw e;
+      }
     });
   }
 
   // ---------------------------------------------------------------- helpers
 
-  async accountFor(userId: string): Promise<Row> {
-    const r = await this.db.query('SELECT * FROM accounts WHERE user_id = $1', [userId]);
-    if (!r.rows[0]) throw new AppError(403, 'NO_ACCOUNT', 'Only kid profiles have a trading account.');
-    return r.rows[0];
-  }
-
-  private async lockAccount(tx: Tx, accountId: string): Promise<Row> {
-    return (await tx.query('SELECT * FROM accounts WHERE id = $1 FOR UPDATE', [accountId])).rows[0];
-  }
-
-  private async lockPosition(tx: Tx, accountId: string, symbol: string): Promise<Row | null> {
-    return (await tx.query('SELECT * FROM positions WHERE account_id = $1 AND symbol = $2 FOR UPDATE', [accountId, symbol])).rows[0] ?? null;
-  }
-
-  private async childSettings(tx: Tx, userId: string): Promise<Row | null> {
-    return (await tx.query('SELECT * FROM child_settings WHERE user_id = $1', [userId])).rows[0] ?? null;
+  async accountFor(userId: string): Promise<AccountRec> {
+    const a = await this.ddb.get<AccountRec>(K.account(userId).PK, 'META');
+    if (!a) throw new AppError(403, 'NO_ACCOUNT', 'Only kid profiles have a trading account.');
+    return a;
   }
 }
 

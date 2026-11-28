@@ -1,5 +1,5 @@
 import type { Config } from './config.js';
-import type { Db } from './db/pool.js';
+import type { Ddb } from './db/dynamo.js';
 import type { AuthDriver } from './auth/drivers.js';
 import type { Sessions } from './auth/session.js';
 import type { AppEvents } from './lib/events.js';
@@ -10,7 +10,7 @@ import type { GamificationService } from './gamification/service.js';
 
 export interface AppContext {
   cfg: Config;
-  db: Db;
+  ddb: Ddb;
   auth: AuthDriver;
   sessions: Sessions;
   events: AppEvents;

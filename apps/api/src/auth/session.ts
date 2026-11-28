@@ -1,9 +1,10 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { PublicUser, Role } from '@stocksprout/shared';
 import type { Config } from '../config.js';
-import type { Db } from '../db/pool.js';
+import type { Ddb } from '../db/dynamo.js';
+import type { UserRec } from '../db/model.js';
 import { AppError } from '../lib/errors.js';
-import type { AuthDriver, Tokens } from './drivers.js';
+import { userBySubject, type AuthDriver, type Tokens } from './drivers.js';
 
 export const AT_COOKIE = 'ss_at';
 export const RT_COOKIE = 'ss_rt';
@@ -18,24 +19,22 @@ declare module 'fastify' {
   }
 }
 
-type Row = Record<string, any>;
-
-export function toPublicUser(r: Row): SessionUser {
+export function toPublicUser(r: UserRec): SessionUser {
   return {
     id: r.id,
     role: r.role,
     username: r.username,
-    displayName: r.display_name,
+    displayName: r.displayName,
     avatar: r.avatar,
-    familyId: r.family_id,
-    familyCode: r.family_code,
+    familyId: r.familyId,
+    familyCode: r.familyCode,
     email: r.role === 'parent' ? r.email : null,
-    subject: r.auth_subject,
+    subject: r.authSubject,
   };
 }
 
 export class Sessions {
-  constructor(private cfg: Config, private db: Db, private auth: AuthDriver) {}
+  constructor(private cfg: Config, private ddb: Ddb, private auth: AuthDriver) {}
 
   private get secure() {
     return this.cfg.COOKIE_SECURE || this.cfg.PUBLIC_ORIGIN.startsWith('https://');
@@ -56,11 +55,8 @@ export class Sessions {
   }
 
   async userBySubject(subject: string): Promise<SessionUser | null> {
-    const r = await this.db.query(
-      `SELECT u.*, f.family_code FROM users u JOIN families f ON f.id = u.family_id WHERE u.auth_subject = $1 AND NOT u.disabled`,
-      [subject],
-    );
-    return r.rows[0] ? toPublicUser(r.rows[0]) : null;
+    const u = await userBySubject(this.ddb, subject);
+    return u && !u.disabled ? toPublicUser(u) : null;
   }
 
   /** Resolve the current user from cookies, transparently refreshing an expired access token. */

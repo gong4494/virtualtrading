@@ -14,7 +14,8 @@ import {
 } from '@aws-sdk/client-cognito-identity-provider';
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import type { Config } from '../config.js';
-import type { Db } from '../db/pool.js';
+import type { Ddb } from '../db/dynamo.js';
+import { K, type UserRec } from '../db/model.js';
 import { AppError } from '../lib/errors.js';
 
 export interface Tokens {
@@ -50,7 +51,7 @@ export class LocalAuthDriver implements AuthDriver {
   readonly name = 'local' as const;
   private key: Uint8Array;
 
-  constructor(private db: Db, secret: string) {
+  constructor(private ddb: Ddb, secret: string) {
     this.key = new TextEncoder().encode(secret);
   }
 
@@ -83,8 +84,8 @@ export class LocalAuthDriver implements AuthDriver {
   }
 
   async login(subject: string, password: string): Promise<Tokens> {
-    const row = (await this.db.query('SELECT password_hash FROM users WHERE auth_subject = $1 AND NOT disabled', [subject])).rows[0];
-    if (!row?.password_hash || !(await bcrypt.compare(password, row.password_hash))) throw invalidLogin();
+    const user = await userBySubject(this.ddb, subject);
+    if (!user || user.disabled || !user.passwordHash || !(await bcrypt.compare(password, user.passwordHash))) throw invalidLogin();
     return this.issue(subject);
   }
 
@@ -105,7 +106,9 @@ export class LocalAuthDriver implements AuthDriver {
   }
 
   async setPassword(subject: string, password: string) {
-    await this.db.query('UPDATE users SET password_hash = $2, updated_at = now() WHERE auth_subject = $1', [subject, await this.hash(password)]);
+    const user = await userBySubject(this.ddb, subject);
+    if (!user) return;
+    await this.ddb.update(user.PK, 'META', 'SET passwordHash = :h, updatedAt = :t', { ':h': await this.hash(password), ':t': new Date().toISOString() });
   }
 
   async deleteIdentity() {}
@@ -231,6 +234,11 @@ export class CognitoAuthDriver implements AuthDriver {
   }
 }
 
-export function createAuthDriver(cfg: Config, db: Db): AuthDriver {
-  return cfg.AUTH_DRIVER === 'cognito' ? new CognitoAuthDriver(cfg) : new LocalAuthDriver(db, cfg.SESSION_SECRET!);
+export function createAuthDriver(cfg: Config, ddb: Ddb): AuthDriver {
+  return cfg.AUTH_DRIVER === 'cognito' ? new CognitoAuthDriver(cfg) : new LocalAuthDriver(ddb, cfg.SESSION_SECRET!);
+}
+
+export async function userBySubject(ddb: Ddb, subject: string): Promise<UserRec | null> {
+  const ref = await ddb.get<{ userId: string }>(K.uniqSubject(subject).PK, 'META');
+  return ref ? ddb.get<UserRec>(K.user(ref.userId).PK, 'META') : null;
 }

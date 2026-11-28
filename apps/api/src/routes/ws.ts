@@ -50,6 +50,15 @@ export function registerWebSocket(app: FastifyInstance, ctx: AppContext) {
       socket.close(4403, 'origin not allowed');
       return;
     }
+    // Attach the listener immediately and buffer messages until the session is
+    // resolved; otherwise a subscribe sent right after connecting would be lost.
+    const pending: string[] = [];
+    let onMessage: ((raw: string) => Promise<void>) | null = null;
+    socket.on('message', (raw) => {
+      const text = raw.toString();
+      if (onMessage) void onMessage(text);
+      else if (pending.length < 20) pending.push(text);
+    });
     const user = await sessions.resolve(req, null);
     if (!user) {
       socket.close(4401, 'unauthenticated');
@@ -62,10 +71,10 @@ export function registerWebSocket(app: FastifyInstance, ctx: AppContext) {
     send(client, { type: 'hello', feed: market.feed, market: market.marketStatus() });
 
     socket.on('pong', () => (client.alive = true));
-    socket.on('message', async (raw) => {
+    onMessage = async (raw: string) => {
       let msg: ClientMessage;
       try {
-        msg = JSON.parse(raw.toString());
+        msg = JSON.parse(raw);
       } catch {
         return;
       }
@@ -94,7 +103,8 @@ export function registerWebSocket(app: FastifyInstance, ctx: AppContext) {
         }
         market.removeInterest(removed);
       }
-    });
+    };
+    for (const m of pending.splice(0)) void onMessage(m);
     socket.on('close', () => {
       all.delete(client);
       byUser.get(user.id)?.delete(client);

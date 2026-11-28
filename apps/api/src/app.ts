@@ -7,9 +7,8 @@ import rateLimit from '@fastify/rate-limit';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import { ZodError } from 'zod';
-import { databaseUrl, type Config } from './config.js';
-import { createPool, type Db } from './db/pool.js';
-import { migrate } from './db/migrate.js';
+import type { Config } from './config.js';
+import { Ddb } from './db/dynamo.js';
 import { createAuthDriver, type AuthDriver } from './auth/drivers.js';
 import { Sessions } from './auth/session.js';
 import { AppEvents } from './lib/events.js';
@@ -30,7 +29,7 @@ import { registerMarketRoutes } from './routes/market.js';
 import { registerWebSocket } from './routes/ws.js';
 
 export interface BuildOptions {
-  db?: Db;
+  ddb?: Ddb;
   provider?: MarketDataProvider;
   auth?: AuthDriver;
   now?: () => number;
@@ -51,21 +50,21 @@ export async function buildApp(cfg: Config, opts: BuildOptions = {}): Promise<{ 
     bodyLimit: 64 * 1024,
   });
 
-  const db = opts.db ?? createPool(databaseUrl(cfg), { ssl: cfg.DB_SSL, max: cfg.DB_POOL_MAX });
-  await migrate(db, (m) => app.log.info(m));
+  const ddb = opts.ddb ?? new Ddb({ table: cfg.DYNAMODB_TABLE, region: cfg.AWS_REGION, endpoint: cfg.DYNAMODB_ENDPOINT });
+  if (cfg.DYNAMODB_CREATE_TABLE) await ddb.ensureTable();
 
   const now = opts.now ?? Date.now;
   const events = new AppEvents();
-  const auth = opts.auth ?? createAuthDriver(cfg, db);
-  const sessions = new Sessions(cfg, db, auth);
+  const auth = opts.auth ?? createAuthDriver(cfg, ddb);
+  const sessions = new Sessions(cfg, ddb, auth);
   const provider = opts.provider ?? createProvider(cfg);
   if (provider instanceof TestProvider && cfg.NODE_ENV === 'test') provider.now = now;
   const market = new MarketDataService(provider, new MarketCalendar(), cfg, app.log, now);
-  const engine = new TradingEngine(db, market, cfg, events, now);
-  const portfolio = new PortfolioService(db, market, now);
-  const games = new GamificationService(db, portfolio, now);
+  const engine = new TradingEngine(ddb, market, cfg, events, now);
+  const portfolio = new PortfolioService(ddb, market, now);
+  const games = new GamificationService(ddb, portfolio, now);
   games.attach(events);
-  const ctx: AppContext = { cfg, db, auth, sessions, events, market, engine, portfolio, games, now };
+  const ctx: AppContext = { cfg, ddb, auth, sessions, events, market, engine, portfolio, games, now };
 
   await app.register(helmet, {
     contentSecurityPolicy: {
@@ -121,7 +120,7 @@ export async function buildApp(cfg: Config, opts: BuildOptions = {}): Promise<{ 
   });
 
   app.get('/api/health', async () => {
-    await db.query('SELECT 1');
+    await ddb.ping();
     return { ok: true, feed: { provider: market.feed.provider, feed: market.feed.feed, verified: market.feed.verified, streaming: market.feed.streaming } };
   });
 
@@ -177,7 +176,6 @@ export async function buildApp(cfg: Config, opts: BuildOptions = {}): Promise<{ 
   app.addHook('onClose', async () => {
     timers.forEach(clearInterval);
     market.stop();
-    if (!opts.db) await db.end();
   });
 
   return { app, ctx };
