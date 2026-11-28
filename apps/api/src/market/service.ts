@@ -466,6 +466,7 @@ export class MarketDataService extends EventEmitter {
 
   /** Returns asset metadata, or null when the symbol is not a tradable US equity. */
   async getAsset(symbol: string): Promise<ProviderAsset | null> {
+    this.requireFeed(); // without verified market data we cannot tell whether a symbol is tradable
     if (!this.assets.size) await this.loadAssets();
     const a = this.assets.get(symbol);
     if (a) return a;
