@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>风屿</title>
+<meta name="claude:search" content="风屿 is a 3D open-world exploration game set on one small island, in Chinese. The player runs, climbs cliffs and towers, glides on a kite, swims, solves torch, pressure-plate and timed-chase puzzles, and lights three wind towers to reach a floating isle. Anime-style cel-shaded look with a day and night cycle. Adventure game, climbing and gliding sandbox, keyboard and touch.">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no,viewport-fit=cover">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Ma+Shan+Zheng&family=Noto+Sans+SC:wght@400;600&display=swap">
+<style>
+:root{color-scheme:light;--ink:#1f2f45;--paper:#fff9ec;--red:#d9462f;--st:env(safe-area-inset-top,0px);--sb:env(safe-area-inset-bottom,0px);--sl:env(safe-area-inset-left,0px);--sr:env(safe-area-inset-right,0px)}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html,body{margin:0;height:100%;overflow:hidden;background:#8cc8e0;color:var(--ink);font:16px/1.55 "Noto Sans SC","PingFang SC","Microsoft YaHei",sans-serif;overscroll-behavior:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+#view{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:0}
+button{font:600 16px/1 inherit;font-family:inherit;color:var(--ink);background:var(--paper);border:0;border-radius:6px;min-height:46px;padding:0 22px;cursor:pointer;touch-action:manipulation}
+button:hover{background:#fff}button:focus-visible{outline:3px solid #ffd24a;outline-offset:3px}
+button.main{background:var(--red);color:#fff}button.main:hover{background:#eb5a42}
+.hud,.sheet{display:none}
+[data-mode=play] .hud{display:block}
+#quest{position:fixed;left:calc(20px + var(--sl));top:calc(18px + var(--st));color:#fff;text-shadow:0 1px 3px #0b2038b0,0 0 14px #0b203870;pointer-events:none;max-width:46vw}
+#goal{font-weight:600}#pips{display:inline-flex;gap:7px;margin-right:16px}
+#pips i{width:13px;height:13px;transform:rotate(45deg);border:2px solid #fff;background:#0b203850}#pips i.on{background:#ffc23c}
+#row{display:flex;align-items:center;margin-top:6px;font-size:14px}
+#corner{position:fixed;right:calc(18px + var(--sr));top:calc(16px + var(--st));text-align:right}
+#bMap{padding:0;width:124px;height:124px;border-radius:50%;overflow:hidden;border:3px solid var(--paper);box-shadow:0 2px 14px #0b203860;display:block;background:#34708f}
+#mini{width:100%;height:100%;display:block}
+#bPause{margin-top:10px;min-height:44px;padding:0 14px;font-size:14px;background:#fff9ecd8}
+#toast{position:fixed;left:50%;top:22%;transform:translate(-50%,-8px);text-align:center;color:#fff;text-shadow:0 2px 6px #0b2038c0,0 0 22px #0b2038a0;opacity:0;transition:.35s;pointer-events:none;width:min(90vw,560px)}
+#toast.on{opacity:1;transform:translate(-50%,0)}#toastA{font:400 34px/1.2 "Ma Shan Zheng","KaiTi",serif}#toastB{font-size:16px}
+#hint{position:fixed;left:50%;bottom:calc(44px + var(--sb));transform:translateX(-50%);background:#13243ad0;color:#fff;padding:10px 18px;border-radius:6px;opacity:0;transition:opacity .3s;pointer-events:none;width:max-content;max-width:88vw;text-align:center}
+#hint.on{opacity:1}
+#use{position:fixed;left:calc(50% + 90px);top:54%;display:flex;align-items:center;gap:10px;padding:0 18px 0 8px;box-shadow:0 2px 12px #0b203850}
+#use b{background:var(--ink);color:#fff;border-radius:4px;width:30px;height:30px;display:grid;place-items:center}
+#timer{position:fixed;left:50%;top:calc(18px + var(--st));transform:translateX(-50%);width:min(40vw,300px);color:#fff;text-align:center;text-shadow:0 1px 4px #0b2038;pointer-events:none}
+#timer div{height:8px;background:#0b203880;border-radius:4px;overflow:hidden;margin-top:4px}#timerBar{display:block;height:100%;background:#ffc23c}
+#stam{position:fixed;left:0;top:0;width:58px;height:58px;opacity:0;pointer-events:none}
+#stam circle{fill:none;stroke-width:5}#arc{stroke-dasharray:100;transition:stroke .2s}
+#title{position:fixed;inset:0;display:none;flex-direction:column;justify-content:center;align-items:flex-start;padding:calc(24px + var(--st)) 24px calc(24px + var(--sb)) max(7vw,24px);background:linear-gradient(90deg,#0f2c4cb8,#0f2c4c50 42%,#0f2c4c00 68%);color:#fff}
+[data-mode=title] #title{display:flex}
+#title h1{font:400 clamp(96px,17vw,190px)/.95 "Ma Shan Zheng","KaiTi",serif;margin:0 0 10px;text-shadow:0 4px 30px #0b203870}
+#title p{margin:0 0 28px;font-size:18px;max-width:21em;text-shadow:0 1px 8px #0b2038}
+#title button{min-height:54px;padding:0 38px;font-size:18px}
+#keys{margin-top:30px;font-size:14px;line-height:1.9;text-shadow:0 1px 6px #0b2038}.touch #keys{display:none}
+.sheet{position:fixed;inset:0;background:#0f2338a8;place-items:center;padding:calc(16px + var(--st)) 16px calc(16px + var(--sb));overflow:auto}
+[data-mode=pause] #pause,[data-mode=map] #mapS,[data-mode=end] #end{display:grid}
+.card{background:var(--paper);padding:28px 30px;border-radius:8px;width:min(100%,380px)}
+.card h2{font:400 42px/1.1 "Ma Shan Zheng","KaiTi",serif;margin:0 0 16px}.card button{display:block;width:100%;margin-top:10px;background:#e6dcc4}.card button.main{background:var(--red)}
+.card dl{display:grid;grid-template-columns:1fr auto;gap:6px 20px;margin:0 0 18px}.card dd{margin:0;font-weight:600}
+#mapBox{position:relative;width:min(92vw,calc(100dvh - 120px),760px);aspect-ratio:1;border:5px solid var(--paper);border-radius:8px;overflow:hidden}#map{width:100%;height:100%;display:block}
+#ports button{position:absolute;white-space:nowrap;transform:translate(-50%,14px);min-height:44px;padding:0 12px;font-size:14px;box-shadow:0 2px 8px #0b203870}#ports button:disabled{background:#35506cd0;color:#fff;cursor:default}
+#mapRow{display:flex;gap:16px;align-items:center;justify-content:space-between;color:#fff;margin-top:12px;font-size:15px}
+#pad,#stick{display:none}
+.touch[data-mode=play] #pad{display:block}
+#pad button{position:fixed;border-radius:50%;padding:0;background:#fff9ecc8;box-shadow:0 2px 10px #0b203850;touch-action:none}
+#tJump{width:78px;height:78px;font-size:22px;right:calc(26px + var(--sr));bottom:calc(34px + var(--sb))}#tRun{width:62px;height:62px;font-size:19px;right:calc(118px + var(--sr));bottom:calc(26px + var(--sb))}#tDrop{width:56px;height:56px;font-size:18px;right:calc(36px + var(--sr));bottom:calc(126px + var(--sb))}
+#stick{position:fixed;width:120px;height:120px;margin:-60px 0 0 -60px;border-radius:50%;background:#fff3;border:2px solid #fff9;pointer-events:none}.touch #stick.on{display:block}#knob{position:absolute;left:34px;top:34px;width:48px;height:48px;border-radius:50%;background:#fff9ece0}
+.touch #hint{bottom:calc(206px + var(--sb))}.touch #use{left:auto;right:calc(110px + var(--sr));top:auto;bottom:calc(132px + var(--sb))}.touch #use b{display:none}.touch #use{padding:0 18px}
+#load{position:fixed;inset:0;display:grid;place-items:center;background:#1c4a70;color:#fff;font:400 40px "Ma Shan Zheng","KaiTi",serif;z-index:9}
+@media(max-width:600px){#bMap{width:92px;height:92px}#quest{left:calc(14px + var(--sl))}#goal{font-size:15px}#timer{top:calc(128px + var(--st));width:60vw}#title{justify-content:flex-end;padding-bottom:calc(60px + var(--sb));background:linear-gradient(0deg,#0f2c4cd0,#0f2c4c00 62%)}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body data-mode="load">
+<canvas id="view" tabindex="0" aria-label="风屿游戏画面"></canvas>
+<div class="hud">
+  <div id="quest"><div id="goal"></div><div id="row"><span id="pips"></span>风灵&nbsp;<span id="spirits"></span></div></div>
+  <div id="corner"><button id="bMap" aria-label="打开地图"><canvas id="mini" width="240" height="240"></canvas></button><button id="bPause">暂停</button></div>
+  <div id="timer" hidden><span id="timerTxt"></span><div><i id="timerBar"></i></div></div>
+  <button id="use" hidden><b>E</b><span id="useTxt"></span></button>
+  <div id="hint" role="status"></div>
+  <svg id="stam" viewBox="0 0 40 40"><circle cx="20" cy="20" r="15.9" stroke="#0b203890"/><circle id="arc" cx="20" cy="20" r="15.9" stroke="#ffd24a" pathLength="100" transform="rotate(-90 20 20)"/></svg>
+</div>
+<div id="toast" role="status"><div id="toastA"></div><div id="toastB"></div></div>
+<div id="stick"><div id="knob"></div></div>
+<div id="pad"><button id="tRun">跑</button><button id="tJump">跃</button><button id="tDrop">落</button></div>
+<section id="title"><h1>风屿</h1><p>三座风塔熄灭已久。爬上去，点亮它们，再乘风去看天上的那座岛。</p><button id="go" class="main">踏上风屿</button>
+<div id="keys">W A S D 移动　鼠标转视角　空格键跳跃和滑翔<br>Shift 奔跑　E 互动　X 松手　M 地图　Esc 暂停</div></section>
+<section id="pause" class="sheet"><div class="card"><h2>歇一会儿</h2><button id="resume" class="main">继续</button><button id="snd">声音：开</button><button id="wipe">清除进度</button></div></section>
+<section id="mapS" class="sheet"><div><div id="mapBox"><canvas id="map" width="1024" height="1024"></canvas><div id="ports"></div></div><div id="mapRow"><span>点选已点亮的风塔即可传送</span><button id="mapX">返回</button></div></div></section>
+<section id="end" class="sheet"><div class="card"><h2>风又起了</h2><dl><dt>旅程用时</dt><dd id="endTime"></dd><dt>找到风灵</dt><dd id="endSp"></dd></dl><button id="endGo" class="main">继续探索</button></div></section>
+<div id="load">风起中……</div>
+<script type="module">
+import('./js/main.js').catch(e=>{document.getElementById('load').textContent='无法启动，请换一个支持 WebGL 2 的浏览器';console.error(e)});
+</script>
+</body>
+</html>
